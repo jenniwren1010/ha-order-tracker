@@ -94,7 +94,7 @@ The AI helper starts **Off** (`none`) so built-in rules run immediately. To let 
 ### Other Options
 In the same **Configure** screen you can adjust:
 - **Scan interval** (minutes, default `30`)
-- **Email lookback window** (days, default `30`)
+- **Email lookback window** (days, default `90`)
 - **Auto-archive confirmed orders after** (days, default `3` — only applies **after** you tick **Received**)
 - **Ignored senders** (comma-separated domains or email addresses)
 - **Custom keyword rules** (one per line: `sender|subject|retailer|status`, e.g. `localbakery.co.uk|bread box|Local Bakery|dispatched`)
