@@ -1,0 +1,55 @@
+From: "Peak Brew Roasters" <orders@peakbrew.co.uk>
+To: shopper@example.co.uk
+Subject: Order #PB-1042 confirmed
+Date: Fri, 18 Dec 2026 14:20:00 +0000
+Message-ID: <shopify-jsonld-001@peakbrew.co.uk>
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+
+<!DOCTYPE html>
+<html>
+<head>
+  <script type="application/ld+json">
+  {
+    "@context": "http://schema.org",
+    "@type": "Order",
+    "merchant": {
+      "@type": "Organization",
+      "name": "Peak Brew Roasters"
+    },
+    "orderNumber": "PB-1042",
+    "orderStatus": "http://schema.org/OrderProcessing",
+    "acceptedOffer": [
+      {
+        "@type": "Offer",
+        "itemOffered": {
+          "@type": "Product",
+          "name": "Monmouth Blend Beans 1kg"
+        }
+      },
+      {
+        "@type": "Offer",
+        "itemOffered": {
+          "@type": "Product",
+          "name": "V60 Filter Papers"
+        }
+      }
+    ],
+    "orderDelivery": {
+      "@type": "ParcelDelivery",
+      "carrier": {
+        "@type": "Organization",
+        "name": "Evri"
+      },
+      "trackingNumber": "H001234567890123",
+      "trackingUrl": "https://www.evri.com/track/parcel/H001234567890123",
+      "expectedArrivalUntil": "2026-12-23T18:00:00Z"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>Thank you for your order!</h1>
+  <p>Order #PB-1042 is being prepared. Estimated delivery: 23/12/2026.</p>
+</body>
+</html>

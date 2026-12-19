@@ -1,0 +1,278 @@
+"""Unit tests for Tier 1 (Schema.org), Tier 2 (UK rules), and Tier 3 (LLM) parsers."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from conftest import load_fixture_bytes, run_async
+
+from custom_components.order_tracker.const import (
+    AI_MODE_GEMINI,
+    AI_MODE_OLLAMA,
+    CARRIER_AMAZON,
+    CARRIER_DPD,
+    CARRIER_EVRI,
+    CARRIER_ROYAL_MAIL,
+    STATUS_DELIVERED,
+    STATUS_DISPATCHED,
+    STATUS_ORDERED,
+    STATUS_OUT_FOR_DELIVERY,
+)
+from custom_components.order_tracker.parser import (
+    RawEmailMessage,
+    parse_email,
+    parse_eml_bytes,
+    parse_schema_org,
+    parse_uk_rules,
+)
+from custom_components.order_tracker.parser.models import parse_custom_rules
+from custom_components.order_tracker.parser.uk_rules import (
+    parse_delivery_window,
+    parse_uk_date,
+)
+
+
+def test_amazon_uk_confirmation_fixture():
+    msg = parse_eml_bytes(load_fixture_bytes("amazon_uk_confirmation.eml"))
+    result = parse_uk_rules(msg)
+    assert result is not None
+    assert result.retailer == "Amazon UK"
+    assert result.order_number == "204-8821940-5512345"
+    assert result.status == STATUS_ORDERED
+    assert result.expected_delivery_date == "2026-12-22"
+    assert "Anker USB-C Cable 2m" in result.items_summary
+    assert "+ 1 more" in result.items_summary
+
+
+def test_amazon_uk_dispatch_fixture():
+    msg = parse_eml_bytes(load_fixture_bytes("amazon_uk_dispatch.eml"))
+    result = parse_uk_rules(msg)
+    assert result is not None
+    assert result.retailer == "Amazon UK"
+    assert result.order_number == "204-8821940-5512345"
+    assert result.status == STATUS_DISPATCHED
+    assert result.carrier == CARRIER_AMAZON
+    assert result.tracking_number == "UK9988776655"
+    assert result.expected_delivery_date == "2026-12-21"
+
+
+def test_shopify_jsonld_tier1():
+    msg = parse_eml_bytes(load_fixture_bytes("shopify_jsonld_confirmation.eml"))
+    result = parse_schema_org(msg)
+    assert result is not None
+    assert result.retailer == "Peak Brew Roasters"
+    assert result.order_number == "PB-1042"
+    assert result.status == STATUS_ORDERED
+    assert result.carrier == CARRIER_EVRI
+    assert result.tracking_number == "H001234567890123"
+    assert result.tracking_url == "https://www.evri.com/track/parcel/H001234567890123"
+    assert result.expected_delivery_date == "2026-12-23"
+    assert result.items_summary == "Monmouth Blend Beans 1kg + 1 more"
+    assert result.confidence >= 0.9
+
+
+def test_schema_org_microdata():
+    html = """
+    <div itemscope itemtype="http://schema.org/ParcelDelivery">
+      <div itemprop="carrier" itemscope itemtype="http://schema.org/Organization">
+        <meta itemprop="name" content="Royal Mail" />
+      </div>
+      <meta itemprop="trackingNumber" content="GB987654321GB" />
+      <link itemprop="deliveryStatus" href="http://schema.org/OrderInTransit" />
+      <time itemprop="expectedArrivalFrom" datetime="2026-12-22T09:00:00Z"></time>
+      <time itemprop="expectedArrivalUntil" datetime="2026-12-22T12:00:00Z"></time>
+      <div itemprop="partOfOrder" itemscope itemtype="http://schema.org/Order">
+        <meta itemprop="orderNumber" content="JL-99881" />
+        <div itemprop="merchant" itemscope itemtype="http://schema.org/Organization">
+          <meta itemprop="name" content="John Lewis" />
+        </div>
+      </div>
+    </div>
+    """
+    msg = RawEmailMessage(
+        uid="1",
+        message_id="<micro-1@example.com>",
+        sender="John Lewis <orders@johnlewis.com>",
+        subject="Your parcel is on its way",
+        date="2026-12-19T08:00:00+00:00",
+        text_body="",
+        html_body=html,
+    )
+    res = parse_schema_org(msg)
+    assert res is not None
+    assert res.retailer == "John Lewis"
+    assert res.order_number == "JL-99881"
+    assert res.carrier == CARRIER_ROYAL_MAIL
+    assert res.tracking_number == "GB987654321GB"
+    assert res.expected_delivery_date == "2026-12-22"
+    assert res.delivery_window == "09:00–12:00"
+    assert res.tracking_url is not None and "GB987654321GB" in res.tracking_url
+
+
+def test_royal_mail_due_today_fixture():
+    msg = parse_eml_bytes(load_fixture_bytes("royal_mail_due_today.eml"))
+    result = parse_uk_rules(msg)
+    assert result is not None
+    assert result.carrier == CARRIER_ROYAL_MAIL
+    assert result.retailer == "Waterstones"
+    assert result.status == STATUS_OUT_FOR_DELIVERY
+    assert result.tracking_number == "GB123456789GB"
+    assert result.expected_delivery_date == "2026-12-19"
+    assert result.delivery_window == "10:00–13:00"
+    assert result.tracking_url == "https://www.royalmail.com/track-your-item#/tracking-results/GB123456789GB"
+
+
+def test_evri_pair_fixtures():
+    ofd = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("evri_out_for_delivery.eml")))
+    deliv = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("evri_delivered.eml")))
+    assert ofd is not None and deliv is not None
+    assert ofd.carrier == CARRIER_EVRI
+    assert ofd.status == STATUS_OUT_FOR_DELIVERY
+    assert ofd.delivery_window == "14:00–16:00"
+    assert ofd.tracking_number == "H009876543210987"
+    assert deliv.carrier == CARRIER_EVRI
+    assert deliv.status == STATUS_DELIVERED
+    assert deliv.tracking_number == "H009876543210987"
+    assert deliv.tracking_url == "https://www.evri.com/track/parcel/H009876543210987"
+
+
+def test_dpd_delivery_slot_fixture():
+    msg = parse_eml_bytes(load_fixture_bytes("dpd_delivery_slot.eml"))
+    result = parse_uk_rules(msg)
+    assert result is not None
+    assert result.carrier == CARRIER_DPD
+    assert result.retailer == "Currys"
+    assert result.status == STATUS_OUT_FOR_DELIVERY
+    assert result.expected_delivery_date == "2026-12-19"
+    assert result.delivery_window == "11:00–12:00"
+    assert result.tracking_number == "15501234567890"
+    assert result.tracking_url == "https://track.dpd.co.uk/search?reference=15501234567890"
+
+
+def test_promo_newsletter_ignored():
+    msg = parse_eml_bytes(load_fixture_bytes("promo_newsletter.eml"))
+    result = run_async(parse_email(msg))
+    assert result is None
+
+
+def test_uk_date_formats_and_year_rollover():
+    ref = datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc)
+    assert parse_uk_date("Estimated delivery: 24/12/2026", ref) == "2026-12-24"
+    assert parse_uk_date("Expected by 2 January", ref) == "2027-01-02"
+    assert parse_uk_date("Arriving Tomorrow between 10:00 and 11:00", ref) == "2026-12-30"
+    assert parse_delivery_window("Tomorrow between 10:00 and 11:00") == "10:00–11:00"
+    assert parse_delivery_window("Slot: 9am to 11am") == "09:00–11:00"
+
+
+def test_custom_keyword_rule():
+    rules = parse_custom_rules("localbakery.co.uk|bread box|Local Bakery|dispatched")
+    msg = RawEmailMessage(
+        uid="9",
+        message_id="<bakery-1@example.com>",
+        sender="info@localbakery.co.uk",
+        subject="Your weekly bread box is ready",
+        date="2026-12-19T08:00:00+00:00",
+        text_body="See you soon!",
+        html_body="",
+    )
+    res = parse_uk_rules(msg, custom_rules=rules)
+    assert res is not None
+    assert res.retailer == "Local Bakery"
+    assert res.status == STATUS_DISPATCHED
+
+
+def test_llm_gemini_fallback_and_non_order_guard():
+    unusual_msg = RawEmailMessage(
+        uid="10",
+        message_id="<indie-1@example.com>",
+        sender="hello@indieshop.co.uk",
+        subject="Quick note about your parcel",
+        date="2026-12-19T09:00:00+00:00",
+        text_body="Cheers! We popped your ceramic mug in the post with Royal Mail today, arrives 22 Dec.",
+        html_body="",
+    )
+
+    async def fake_gemini_order(_url, _payload, _headers):
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"is_order": true, "retailer": "Indie Shop", '
+                                    '"items_summary": "Ceramic mug", "order_number": "IND-42", '
+                                    '"status": "dispatched", "expected_delivery_date": "2026-12-22", '
+                                    '"delivery_window": null, "carrier": "Royal Mail", '
+                                    '"tracking_number": "GB111222333GB", "tracking_url": null, '
+                                    '"confidence": 0.9}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    res = run_async(
+        parse_email(
+            unusual_msg,
+            ai_mode=AI_MODE_GEMINI,
+            ai_api_key="test-key",
+            http_post=fake_gemini_order,
+        )
+    )
+    assert res is not None
+    assert res.retailer == "Indie Shop"
+    assert res.items_summary == "Ceramic mug"
+    assert res.tracking_url == "https://www.royalmail.com/track-your-item#/tracking-results/GB111222333GB"
+
+    # Non-order marketing email must return None even when LLM is enabled
+    async def fake_gemini_not_order(_url, _payload, _headers):
+        return {"candidates": [{"content": {"parts": [{"text": '{"is_order": false}'}]}}]}
+
+    promo = parse_eml_bytes(load_fixture_bytes("promo_newsletter.eml"))
+    assert (
+        run_async(
+            parse_email(
+                promo,
+                ai_mode=AI_MODE_GEMINI,
+                ai_api_key="test-key",
+                http_post=fake_gemini_not_order,
+            )
+        )
+        is None
+    )
+
+
+def test_llm_ollama_fallback():
+    msg = RawEmailMessage(
+        uid="11",
+        message_id="<ollama-1@example.com>",
+        sender="team@crafty.co.uk",
+        subject="Heads up from Crafty",
+        date="2026-12-19T10:00:00+00:00",
+        text_body="Your yarn bundle is on the van for 20 Dec.",
+        html_body="",
+    )
+
+    async def fake_ollama(_url, payload, _headers):
+        assert payload["format"] == "json"
+        return {
+            "response": (
+                '{"is_order": true, "retailer": "Crafty", "items_summary": "Yarn bundle", '
+                '"status": "in_transit", "expected_delivery_date": "2026-12-20", "confidence": 0.88}'
+            )
+        }
+
+    res = run_async(
+        parse_email(
+            msg,
+            ai_mode=AI_MODE_OLLAMA,
+            ai_endpoint="http://localhost:11434/api/generate",
+            http_post=fake_ollama,
+        )
+    )
+    assert res is not None
+    assert res.retailer == "Crafty"
+    assert res.expected_delivery_date == "2026-12-20"

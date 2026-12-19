@@ -1,0 +1,239 @@
+"""Tier 3 parser: Optional LLM fallback (local Ollama or Google Gemini API)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Awaitable, Callable
+
+from ..const import (
+    AI_MODE_GEMINI,
+    AI_MODE_NONE,
+    AI_MODE_OLLAMA,
+    ALL_STATUSES,
+    DEFAULT_GEMINI_ENDPOINT,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OLLAMA_ENDPOINT,
+    DEFAULT_OLLAMA_MODEL,
+    STATUS_ORDERED,
+)
+from .models import (
+    EmailParseResult,
+    RawEmailMessage,
+    build_tracking_url,
+)
+from .uk_rules import strip_html_to_text
+
+_LOGGER = logging.getLogger(__name__)
+
+MAX_BODY_CHARS = 3000
+
+_SYSTEM_PROMPT = """You extract online shopping order and parcel delivery details from emails for a UK Home Assistant user.
+Return STRICT JSON ONLY (no markdown fences, no commentary) matching this schema:
+{
+  "is_order": true or false,
+  "retailer": "string or null",
+  "items_summary": "short human-readable summary or null",
+  "order_number": "string or null",
+  "status": "ordered" | "dispatched" | "in_transit" | "out_for_delivery" | "delivered" | "delayed" | "cancelled",
+  "expected_delivery_date": "YYYY-MM-DD or null",
+  "delivery_window": "HH:MM–HH:MM or null",
+  "carrier": "Royal Mail" | "Evri" | "DPD" | "Yodel" | "DHL" | "UPS" | "FedEx" | "InPost" | "Amazon Logistics" | "Other" | null,
+  "tracking_number": "string or null",
+  "tracking_url": "string or null",
+  "confidence": 0.0 to 1.0
+}
+If the email is a promotional newsletter, marketing email, password reset, bank statement, or otherwise NOT a real shopping order or delivery update, return {"is_order": false}."""
+
+
+def clean_email_for_llm(email_msg: RawEmailMessage, max_chars: int = MAX_BODY_CHARS) -> str:
+    """Strip HTML boilerplate/tracking pixels and truncate body cleanly."""
+    if email_msg.text_body:
+        text = email_msg.text_body
+    else:
+        html_cleaned = re.sub(
+            r"<img[^>]*(?:width=[\"']?1[\"']?|height=[\"']?1[\"']?|tracking|pixel|open)[^>]*>",
+            " ",
+            email_msg.html_body,
+            flags=re.I,
+        )
+        text = strip_html_to_text(html_cleaned)
+
+    # Collapse long URLs / tracking junk
+    text = re.sub(r"https?://\S{120,}", "[link]", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    if len(text) > max_chars:
+        text = text[:max_chars].rsplit(" ", 1)[0] + "..."
+    return text
+
+
+def _build_prompt(email_msg: RawEmailMessage) -> str:
+    body = clean_email_for_llm(email_msg)
+    return (
+        f"{_SYSTEM_PROMPT}\n\n"
+        f"Email Date: {email_msg.date}\n"
+        f"From: {email_msg.sender}\n"
+        f"Subject: {email_msg.subject}\n\n"
+        f"Body:\n{body}"
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    if not raw_text:
+        return None
+    text = raw_text.strip()
+    # Strip optional markdown code fences
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, flags=re.S)
+        if not m:
+            return None
+        try:
+            parsed = json.loads(m.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+
+def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> EmailParseResult | None:
+    if payload.get("is_order") is False:
+        return None
+    retailer = str(payload.get("retailer") or "").strip()
+    if not retailer:
+        return None
+
+    status = str(payload.get("status") or STATUS_ORDERED).strip().lower()
+    if status not in ALL_STATUSES:
+        status = STATUS_ORDERED
+
+    expected_date = payload.get("expected_delivery_date")
+    if isinstance(expected_date, str):
+        expected_date = expected_date.strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", expected_date):
+            expected_date = None
+    else:
+        expected_date = None
+
+    carrier = payload.get("carrier")
+    carrier = str(carrier).strip() if carrier else None
+    tracking_number = payload.get("tracking_number")
+    tracking_number = str(tracking_number).strip() if tracking_number else None
+    tracking_url = payload.get("tracking_url")
+    tracking_url = str(tracking_url).strip() if tracking_url else None
+    if not tracking_url and carrier and tracking_number:
+        tracking_url = build_tracking_url(carrier, tracking_number)
+
+    try:
+        confidence = float(payload.get("confidence", 0.75))
+    except (TypeError, ValueError):
+        confidence = 0.75
+
+    return EmailParseResult(
+        retailer=retailer,
+        items_summary=str(payload.get("items_summary") or "Order items").strip(),
+        order_number=str(payload["order_number"]).strip() if payload.get("order_number") else None,
+        status=status,
+        expected_delivery_date=expected_date,
+        delivery_window=str(payload["delivery_window"]).strip() if payload.get("delivery_window") else None,
+        carrier=carrier,
+        tracking_number=tracking_number,
+        tracking_url=tracking_url,
+        source_email_date=email_msg.date,
+        confidence=max(0.0, min(1.0, confidence)),
+    )
+
+
+HttpPostFn = Callable[[str, dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
+
+
+async def _default_post(
+    url: str,
+    json_payload: dict[str, Any],
+    headers: dict[str, str],
+    session: Any | None = None,
+) -> dict[str, Any]:
+    """Perform an async JSON POST using the provided aiohttp session."""
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=30)
+    if session is not None:
+        async with session.post(url, json=json_payload, headers=headers, timeout=timeout) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+    async with aiohttp.ClientSession(timeout=timeout) as temp_session:
+        async with temp_session.post(url, json=json_payload, headers=headers) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+
+async def extract_with_llm(
+    email_msg: RawEmailMessage,
+    *,
+    ai_mode: str = AI_MODE_NONE,
+    endpoint: str = "",
+    model: str = "",
+    api_key: str = "",
+    session: Any | None = None,
+    http_post: HttpPostFn | None = None,
+) -> EmailParseResult | None:
+    """Tier 3: Optional AI fallback using local Ollama or Google Gemini API."""
+    if ai_mode == AI_MODE_NONE or not ai_mode:
+        return None
+
+    prompt = _build_prompt(email_msg)
+    headers = {"Content-Type": "application/json"}
+
+    try:
+        if ai_mode == AI_MODE_OLLAMA:
+            url = (endpoint or DEFAULT_OLLAMA_ENDPOINT).strip()
+            selected_model = (model or DEFAULT_OLLAMA_MODEL).strip()
+            payload = {
+                "model": selected_model,
+                "prompt": prompt,
+                "format": "json",
+                "stream": False,
+            }
+            if http_post is not None:
+                resp_data = await http_post(url, payload, headers)
+            else:
+                resp_data = await _default_post(url, payload, headers, session=session)
+            raw_text = str(resp_data.get("response") or "")
+
+        elif ai_mode == AI_MODE_GEMINI:
+            if not api_key:
+                _LOGGER.warning("Gemini AI fallback enabled, but no API key is configured")
+                return None
+            base_url = (endpoint or DEFAULT_GEMINI_ENDPOINT).rstrip("/")
+            selected_model = (model or DEFAULT_GEMINI_MODEL).strip()
+            url = f"{base_url}/{selected_model}:generateContent?key={api_key.strip()}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "temperature": 0.1,
+                },
+            }
+            if http_post is not None:
+                resp_data = await http_post(url, payload, headers)
+            else:
+                resp_data = await _default_post(url, payload, headers, session=session)
+            candidates = resp_data.get("candidates") or []
+            parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+            raw_text = str(parts[0].get("text") or "") if parts else ""
+        else:
+            return None
+    except Exception as err:
+        _LOGGER.warning("LLM extraction failed (%s): %s", ai_mode, err)
+        return None
+
+    parsed_json = _extract_json_object(raw_text)
+    if parsed_json is None:
+        return None
+    return _coerce_result(parsed_json, email_msg)

@@ -1,0 +1,114 @@
+scan_now:
+  name: Scan now
+  description: Trigger an immediate IMAP scan for order and delivery emails.
+
+add_order:
+  name: Add order
+  description: Manually add an order to Order Tracker.
+  fields:
+    retailer:
+      name: Retailer
+      description: Shop or retailer name (e.g. John Lewis).
+      required: true
+      example: "John Lewis"
+      selector:
+        text:
+    items_summary:
+      name: Items summary
+      description: Short description of the items ordered.
+      required: true
+      example: "Kettle + 1 more"
+      selector:
+        text:
+    status:
+      name: Status
+      description: Current order status.
+      default: ordered
+      selector:
+        select:
+          options:
+            - ordered
+            - dispatched
+            - in_transit
+            - out_for_delivery
+            - delivered
+            - delayed
+            - cancelled
+    expected_delivery_date:
+      name: Expected delivery date
+      description: Expected delivery date in ISO format (YYYY-MM-DD).
+      example: "2026-12-22"
+      selector:
+        text:
+    carrier:
+      name: Carrier
+      description: Delivery courier name.
+      example: "DPD"
+      selector:
+        text:
+    tracking_url:
+      name: Tracking URL
+      description: Direct tracking link for the parcel.
+      example: "https://track.dpd.co.uk/search?reference=1234567890"
+      selector:
+        text:
+
+update_order:
+  name: Update order
+  description: Update status, item summary, or expected delivery date for an existing order.
+  fields:
+    order_id:
+      name: Order ID
+      description: Unique ID of the order to update.
+      required: true
+      selector:
+        text:
+    status:
+      name: Status
+      description: New status for the order.
+      selector:
+        select:
+          options:
+            - ordered
+            - dispatched
+            - in_transit
+            - out_for_delivery
+            - delivered
+            - delayed
+            - cancelled
+    items_summary:
+      name: Items summary
+      description: Updated item description.
+      selector:
+        text:
+    expected_delivery_date:
+      name: Expected delivery date
+      description: Updated expected delivery date (YYYY-MM-DD).
+      selector:
+        text:
+
+mark_delivered:
+  name: Mark delivered
+  description: Mark an active order as delivered.
+  fields:
+    order_id:
+      name: Order ID
+      description: Unique ID of the order to mark as delivered.
+      required: true
+      selector:
+        text:
+
+archive_order:
+  name: Archive order
+  description: Archive/hide a single order from the dashboard.
+  fields:
+    order_id:
+      name: Order ID
+      description: Unique ID of the order to archive.
+      required: true
+      selector:
+        text:
+
+clear_delivered:
+  name: Clear delivered
+  description: Archive all currently delivered orders.

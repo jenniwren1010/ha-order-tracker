@@ -1,0 +1,462 @@
+"""Persistent storage, deduplication, and lifecycle engine for orders."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+import uuid
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
+
+from .const import (
+    ALL_STATUSES,
+    DEFAULT_AUTO_ARCHIVE_DAYS,
+    EXCEPTION_STATUSES,
+    FALLBACK_MATCH_DAYS,
+    MAX_PROCESSED_IDS,
+    STATUS_CANCELLED,
+    STATUS_DELAYED,
+    STATUS_DELIVERED,
+    STATUS_ORDERED,
+    STATUS_RANK,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+    UPDATE_STATUSES,
+)
+from .parser.models import (
+    EmailParseResult,
+    Order,
+    build_tracking_url,
+    coerce_iso_datetime,
+    normalize_order_number,
+    normalize_retailer,
+    normalize_tracking_number,
+    utc_now_iso,
+)
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _is_generic_items(items_summary: str | None) -> bool:
+    if not items_summary:
+        return True
+    return items_summary.strip().lower() in ("order items", "unknown item", "parcel", "")
+
+
+def resolve_status_transition(
+    current_status: str,
+    incoming_status: str,
+    *,
+    incoming_is_newer: bool,
+) -> str:
+    """Apply monotonic status progression rules with delayed/cancelled support."""
+    if current_status == incoming_status:
+        return current_status
+
+    # Always allow delayed / cancelled flags unless already delivered and receiving delayed
+    if incoming_status == STATUS_CANCELLED:
+        return STATUS_CANCELLED
+    if incoming_status == STATUS_DELAYED:
+        if current_status == STATUS_DELIVERED:
+            return current_status
+        return STATUS_DELAYED
+
+    # Recovering from delayed when a newer progressive status arrives
+    if current_status == STATUS_DELAYED:
+        if incoming_status in STATUS_RANK and incoming_is_newer:
+            return incoming_status
+        return current_status
+
+    # Cancelled orders stay cancelled unless manually changed
+    if current_status == STATUS_CANCELLED:
+        return current_status
+
+    # Monotonic rank comparison
+    cur_rank = STATUS_RANK.get(current_status, 0)
+    inc_rank = STATUS_RANK.get(incoming_status, 0)
+    if inc_rank > cur_rank:
+        return incoming_status
+    return current_status
+
+
+class OrderStore:
+    """Manages persistent orders and processed email IDs."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant | None,
+        *,
+        storage_key: str = STORAGE_KEY,
+        storage_version: int = STORAGE_VERSION,
+        store: Any | None = None,
+    ) -> None:
+        self._store = store if store is not None else Store(hass, storage_version, storage_key)
+        self.orders: dict[str, Order] = {}
+        self.processed_ids: list[str] = []
+        self._processed_set: set[str] = set()
+        self.last_scan: str | None = None
+        self.last_error: str | None = None
+
+    async def async_load(self) -> None:
+        """Load orders and state from Home Assistant storage."""
+        data = await self._store.async_load()
+        if not isinstance(data, dict):
+            return
+        self.orders = {}
+        for raw_order in data.get("orders", []):
+            if isinstance(raw_order, dict):
+                order = Order.from_dict(raw_order)
+                self.orders[order.order_id] = order
+        self.processed_ids = [str(i) for i in data.get("processed_ids", []) if i][-MAX_PROCESSED_IDS:]
+        self._processed_set = set(self.processed_ids)
+        self.last_scan = data.get("last_scan")
+        self.last_error = data.get("last_error")
+
+    async def async_save(self) -> None:
+        """Persist orders and state to Home Assistant storage."""
+        payload = {
+            "orders": [order.to_dict() for order in self.orders.values()],
+            "processed_ids": self.processed_ids[-MAX_PROCESSED_IDS:],
+            "last_scan": self.last_scan,
+            "last_error": self.last_error,
+        }
+        await self._store.async_save(payload)
+
+    def is_processed(self, dedup_key: str) -> bool:
+        """Return True if an email key has already been processed."""
+        return dedup_key in self._processed_set
+
+    def mark_processed(self, dedup_key: str) -> None:
+        """Record an email key as processed (bounded FIFO)."""
+        if not dedup_key or dedup_key in self._processed_set:
+            return
+        self.processed_ids.append(dedup_key)
+        self._processed_set.add(dedup_key)
+        if len(self.processed_ids) > MAX_PROCESSED_IDS:
+            removed = self.processed_ids.pop(0)
+            self._processed_set.discard(removed)
+
+    def _find_matching_order(self, result: EmailParseResult) -> Order | None:
+        """Find an existing order using the 3-step matching cascade."""
+        norm_retailer = normalize_retailer(result.retailer)
+        norm_order_no = normalize_order_number(result.order_number)
+        norm_tracking = normalize_tracking_number(result.tracking_number)
+
+        # 1. Strongest match: normalized order_number + normalized retailer
+        if norm_order_no:
+            for order in self.orders.values():
+                if (
+                    normalize_order_number(order.order_number) == norm_order_no
+                    and normalize_retailer(order.retailer) == norm_retailer
+                ):
+                    return order
+            # If retailer is generic/unknown, still allow unique order_number match
+            if not norm_retailer or norm_retailer in ("unknown retailer", "other"):
+                for order in self.orders.values():
+                    if normalize_order_number(order.order_number) == norm_order_no:
+                        return order
+
+        # 2. Match by tracking_number
+        if norm_tracking:
+            for order in self.orders.values():
+                if normalize_tracking_number(order.tracking_number) == norm_tracking:
+                    return order
+
+        # 3. Active order from same retailer within 14 days for update emails without order_number
+        if not norm_order_no and norm_retailer and result.status in UPDATE_STATUSES:
+            incoming_dt = _parse_iso_dt(result.source_email_date) or datetime.now(timezone.utc)
+            candidates: list[tuple[datetime, Order]] = []
+            for order in self.orders.values():
+                if order.archived or order.status in (STATUS_DELIVERED, STATUS_CANCELLED):
+                    continue
+                if normalize_retailer(order.retailer) != norm_retailer:
+                    continue
+                ref_dt = _parse_iso_dt(order.last_email_date or order.updated_at or order.created_at)
+                if ref_dt is None:
+                    continue
+                if abs((incoming_dt - ref_dt).days) <= FALLBACK_MATCH_DAYS:
+                    candidates.append((ref_dt, order))
+            if candidates:
+                candidates.sort(key=lambda pair: pair[0], reverse=True)
+                return candidates[0][1]
+
+        return None
+
+    def upsert_from_parse_result(
+        self,
+        result: EmailParseResult,
+        email_id: str | None = None,
+    ) -> tuple[Order, str | None, bool]:
+        """Insert or merge a parsed email result.
+
+        Returns `(order, old_status, status_changed)`.
+        For newly created orders, `old_status` is `None` and `status_changed` is `True`.
+        """
+        now_iso = utc_now_iso()
+        email_iso = coerce_iso_datetime(result.source_email_date)
+        incoming_dt = _parse_iso_dt(email_iso) or datetime.now(timezone.utc)
+
+        existing = self._find_matching_order(result)
+        if existing is None:
+            new_order = Order(
+                order_id=str(uuid.uuid4()),
+                retailer=result.retailer or "Unknown Retailer",
+                items_summary=result.items_summary or "Order items",
+                order_number=result.order_number,
+                status=result.status if result.status in ALL_STATUSES else STATUS_ORDERED,
+                expected_delivery_date=result.expected_delivery_date,
+                delivery_window=result.delivery_window,
+                carrier=result.carrier,
+                tracking_number=result.tracking_number,
+                tracking_url=result.tracking_url or build_tracking_url(result.carrier, result.tracking_number),
+                created_at=email_iso,
+                updated_at=now_iso,
+                delivered_at=email_iso if result.status == STATUS_DELIVERED else None,
+                archived=False,
+                source_email_ids=[email_id] if email_id else [],
+                last_email_date=email_iso,
+            )
+            self.orders[new_order.order_id] = new_order
+            return new_order, None, True
+
+        # Merge into existing order
+        old_status = existing.status
+        existing_dt = _parse_iso_dt(existing.last_email_date)
+        incoming_is_newer = existing_dt is None or incoming_dt >= existing_dt
+
+        new_status = resolve_status_transition(
+            existing.status,
+            result.status,
+            incoming_is_newer=incoming_is_newer,
+        )
+        existing.status = new_status
+
+        if new_status == STATUS_DELIVERED and not existing.delivered_at:
+            existing.delivered_at = email_iso
+        elif new_status == STATUS_DELIVERED and incoming_is_newer and old_status != STATUS_DELIVERED:
+            existing.delivered_at = email_iso
+
+        # Preserve richer existing fields while filling blanks & updating newer metadata
+        if _is_generic_items(existing.items_summary) and not _is_generic_items(result.items_summary):
+            existing.items_summary = result.items_summary
+
+        if not existing.order_number and result.order_number:
+            existing.order_number = result.order_number
+
+        if (not existing.retailer or existing.retailer == "Unknown Retailer") and result.retailer:
+            existing.retailer = result.retailer
+
+        if result.carrier and (not existing.carrier or incoming_is_newer):
+            existing.carrier = result.carrier
+
+        if result.tracking_number and (not existing.tracking_number or incoming_is_newer):
+            existing.tracking_number = result.tracking_number
+
+        if result.tracking_url and (not existing.tracking_url or incoming_is_newer):
+            existing.tracking_url = result.tracking_url
+        elif not existing.tracking_url and existing.carrier and existing.tracking_number:
+            existing.tracking_url = build_tracking_url(existing.carrier, existing.tracking_number)
+
+        if result.expected_delivery_date and (not existing.expected_delivery_date or incoming_is_newer):
+            existing.expected_delivery_date = result.expected_delivery_date
+
+        if result.delivery_window and (not existing.delivery_window or incoming_is_newer):
+            existing.delivery_window = result.delivery_window
+
+        if email_id and email_id not in existing.source_email_ids:
+            existing.source_email_ids.append(email_id)
+
+        if incoming_is_newer:
+            existing.last_email_date = email_iso
+
+        existing.updated_at = now_iso
+        return existing, old_status, (new_status != old_status)
+
+    def auto_archive_delivered(
+        self,
+        archive_after_days: int = DEFAULT_AUTO_ARCHIVE_DAYS,
+        now: datetime | None = None,
+    ) -> int:
+        """Archive delivered orders older than `archive_after_days` days."""
+        if archive_after_days < 0:
+            return 0
+        ref_now = now or datetime.now(timezone.utc)
+        cutoff = ref_now - timedelta(days=archive_after_days)
+        archived_count = 0
+        for order in self.orders.values():
+            if order.archived or order.status != STATUS_DELIVERED:
+                continue
+            delivered_dt = _parse_iso_dt(order.delivered_at or order.updated_at)
+            if delivered_dt is not None and delivered_dt <= cutoff:
+                order.archived = True
+                order.updated_at = ref_now.isoformat()
+                archived_count += 1
+        return archived_count
+
+    def add_manual_order(
+        self,
+        *,
+        retailer: str,
+        items_summary: str,
+        status: str = STATUS_ORDERED,
+        expected_delivery_date: str | None = None,
+        delivery_window: str | None = None,
+        carrier: str | None = None,
+        tracking_number: str | None = None,
+        tracking_url: str | None = None,
+        order_number: str | None = None,
+    ) -> Order:
+        """Create and store a manually entered order."""
+        now_iso = utc_now_iso()
+        clean_status = status if status in ALL_STATUSES else STATUS_ORDERED
+        url = tracking_url or build_tracking_url(carrier, tracking_number)
+        order = Order(
+            order_id=str(uuid.uuid4()),
+            retailer=retailer.strip() or "Manual Order",
+            items_summary=items_summary.strip() or "Order items",
+            order_number=(order_number or "").strip() or None,
+            status=clean_status,
+            expected_delivery_date=(expected_delivery_date or "").strip() or None,
+            delivery_window=(delivery_window or "").strip() or None,
+            carrier=(carrier or "").strip() or None,
+            tracking_number=(tracking_number or "").strip() or None,
+            tracking_url=(url or "").strip() or None,
+            created_at=now_iso,
+            updated_at=now_iso,
+            delivered_at=now_iso if clean_status == STATUS_DELIVERED else None,
+            archived=False,
+            source_email_ids=[],
+            last_email_date=now_iso,
+        )
+        self.orders[order.order_id] = order
+        return order
+
+    def update_order(
+        self,
+        order_id: str,
+        *,
+        status: str | None = None,
+        items_summary: str | None = None,
+        expected_delivery_date: str | None = None,
+        carrier: str | None = None,
+        tracking_url: str | None = None,
+        delivery_window: str | None = None,
+    ) -> tuple[Order | None, str | None]:
+        """Manually update an existing order. Returns (order, old_status)."""
+        order = self.orders.get(order_id)
+        if order is None:
+            return None, None
+        old_status = order.status
+        now_iso = utc_now_iso()
+
+        if status is not None and status in ALL_STATUSES:
+            order.status = status
+            if status == STATUS_DELIVERED and not order.delivered_at:
+                order.delivered_at = now_iso
+            elif status != STATUS_DELIVERED:
+                order.delivered_at = None
+        if items_summary is not None:
+            order.items_summary = items_summary.strip() or order.items_summary
+        if expected_delivery_date is not None:
+            order.expected_delivery_date = expected_delivery_date.strip() or None
+        if carrier is not None:
+            order.carrier = carrier.strip() or None
+        if tracking_url is not None:
+            order.tracking_url = tracking_url.strip() or None
+        if delivery_window is not None:
+            order.delivery_window = delivery_window.strip() or None
+
+        order.updated_at = now_iso
+        return order, old_status
+
+    def mark_delivered(self, order_id: str) -> tuple[Order | None, str | None]:
+        """Mark an order as delivered."""
+        return self.update_order(order_id, status=STATUS_DELIVERED)
+
+    def archive_order(self, order_id: str) -> Order | None:
+        """Archive a single order by ID."""
+        order = self.orders.get(order_id)
+        if order is None:
+            return None
+        order.archived = True
+        order.updated_at = utc_now_iso()
+        return order
+
+    def clear_delivered(self) -> int:
+        """Archive all delivered (non-archived) orders."""
+        now_iso = utc_now_iso()
+        count = 0
+        for order in self.orders.values():
+            if not order.archived and order.status == STATUS_DELIVERED:
+                order.archived = True
+                order.updated_at = now_iso
+                count += 1
+        return count
+
+    def get_active_orders(self) -> list[Order]:
+        """Return active (non-delivered, non-archived) orders sorted by ETA ascending."""
+        active = [
+            o for o in self.orders.values()
+            if not o.archived and o.status != STATUS_DELIVERED
+        ]
+        active.sort(
+            key=lambda o: (
+                o.expected_delivery_date is None,
+                o.expected_delivery_date or "9999-12-31",
+                o.retailer.lower(),
+            )
+        )
+        return active
+
+    def get_arriving_today(self, today: date | None = None) -> list[Order]:
+        """Return active orders due today or currently out for delivery."""
+        target = (today or date.today()).isoformat()
+        matching = [
+            o for o in self.get_active_orders()
+            if o.status != STATUS_CANCELLED
+            and (o.expected_delivery_date == target or o.status == "out_for_delivery")
+        ]
+        return matching
+
+    def get_delivered_recent(self) -> list[Order]:
+        """Return delivered (non-archived) orders sorted by delivered_at descending."""
+        delivered = [
+            o for o in self.orders.values()
+            if not o.archived and o.status == STATUS_DELIVERED
+        ]
+        delivered.sort(
+            key=lambda o: o.delivered_at or o.updated_at or "",
+            reverse=True,
+        )
+        return delivered
+
+    def get_counts_by_status(self) -> dict[str, int]:
+        """Return counts of non-archived orders grouped by status."""
+        counts: dict[str, int] = {status: 0 for status in ALL_STATUSES}
+        for order in self.orders.values():
+            if order.archived:
+                continue
+            counts[order.status] = counts.get(order.status, 0) + 1
+        return counts
+
+    def build_snapshot(self, today: date | None = None) -> dict[str, Any]:
+        """Build the coordinator data snapshot dictionary."""
+        return {
+            "active": [o.to_dict() for o in self.get_active_orders()],
+            "arriving_today": [o.to_dict() for o in self.get_arriving_today(today=today)],
+            "delivered_recent": [o.to_dict() for o in self.get_delivered_recent()],
+            "counts_by_status": self.get_counts_by_status(),
+            "last_scan": self.last_scan,
+            "last_error": self.last_error,
+        }

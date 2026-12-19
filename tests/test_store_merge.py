@@ -1,0 +1,201 @@
+"""Unit tests for OrderStore deduplication, monotonic status merges, and archiving."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+
+from conftest import _FakeHass, load_fixture_bytes
+
+from custom_components.order_tracker.const import (
+    CARRIER_ROYAL_MAIL,
+    STATUS_CANCELLED,
+    STATUS_DELAYED,
+    STATUS_DELIVERED,
+    STATUS_DISPATCHED,
+    STATUS_IN_TRANSIT,
+    STATUS_ORDERED,
+    STATUS_OUT_FOR_DELIVERY,
+)
+from custom_components.order_tracker.parser import parse_eml_bytes, parse_uk_rules
+from custom_components.order_tracker.parser.models import EmailParseResult
+from custom_components.order_tracker.store import OrderStore
+
+
+def test_confirmation_dispatch_delivered_merge_preserves_items():
+    store = OrderStore(_FakeHass())
+
+    confirm = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("amazon_uk_confirmation.eml")))
+    dispatch = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("amazon_uk_dispatch.eml")))
+    assert confirm is not None and dispatch is not None
+
+    o1, old1, ch1 = store.upsert_from_parse_result(confirm, email_id="m1")
+    assert old1 is None and ch1 is True
+    original_items = o1.items_summary
+    assert "Anker USB-C Cable 2m" in original_items
+
+    o2, old2, ch2 = store.upsert_from_parse_result(dispatch, email_id="m2")
+    assert o2.order_id == o1.order_id
+    assert old2 == STATUS_ORDERED
+    assert ch2 is True
+    assert o2.status == STATUS_DISPATCHED
+    assert o2.items_summary == original_items
+    assert o2.expected_delivery_date == "2026-12-21"
+    assert o2.tracking_number == "UK9988776655"
+
+    delivered_email = EmailParseResult(
+        retailer="Amazon UK",
+        items_summary="Order items",
+        order_number=None,
+        status=STATUS_DELIVERED,
+        tracking_number="UK9988776655",
+        source_email_date="2026-12-21T14:00:00+00:00",
+    )
+    o3, old3, ch3 = store.upsert_from_parse_result(delivered_email, email_id="m3")
+    assert o3.order_id == o1.order_id
+    assert len(store.orders) == 1
+    assert old3 == STATUS_DISPATCHED
+    assert ch3 is True
+    assert o3.status == STATUS_DELIVERED
+    assert o3.items_summary == original_items
+
+
+def test_monotonic_status_never_downgrades_out_of_order():
+    store = OrderStore(_FakeHass())
+    evri_deliv = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("evri_delivered.eml")))
+    evri_ofd = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("evri_out_for_delivery.eml")))
+    assert evri_deliv is not None and evri_ofd is not None
+
+    # Deliver first, then process older out_for_delivery email
+    order, _, _ = store.upsert_from_parse_result(evri_deliv, email_id="d1")
+    assert order.status == STATUS_DELIVERED
+
+    merged, old_status, changed = store.upsert_from_parse_result(evri_ofd, email_id="d2")
+    assert merged.order_id == order.order_id
+    assert merged.status == STATUS_DELIVERED
+    assert old_status == STATUS_DELIVERED
+    assert changed is False
+
+
+def test_same_retailer_14_day_fallback_match():
+    store = OrderStore(_FakeHass())
+    initial = EmailParseResult(
+        retailer="Boots",
+        items_summary="Vitamin D3 Tablets",
+        order_number="BT-1001",
+        status=STATUS_ORDERED,
+        source_email_date="2026-12-10T10:00:00+00:00",
+    )
+    update = EmailParseResult(
+        retailer="Boots",
+        items_summary="Order items",
+        order_number=None,
+        status=STATUS_IN_TRANSIT,
+        carrier=CARRIER_ROYAL_MAIL,
+        tracking_number="GB555666777GB",
+        expected_delivery_date="2026-12-14",
+        source_email_date="2026-12-12T10:00:00+00:00",
+    )
+    o1, _, _ = store.upsert_from_parse_result(initial, email_id="b1")
+    o2, old2, ch2 = store.upsert_from_parse_result(update, email_id="b2")
+    assert o1.order_id == o2.order_id
+    assert old2 == STATUS_ORDERED and ch2 is True
+    assert o2.items_summary == "Vitamin D3 Tablets"
+    assert o2.tracking_number == "GB555666777GB"
+
+
+def test_delayed_and_cancelled_transitions():
+    store = OrderStore(_FakeHass())
+    o1, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="John Lewis",
+            items_summary="Kettle",
+            order_number="JL-1",
+            status=STATUS_IN_TRANSIT,
+            source_email_date="2026-12-15T10:00:00+00:00",
+        )
+    )
+    o2, old2, ch2 = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="John Lewis",
+            items_summary="Order items",
+            order_number="JL-1",
+            status=STATUS_DELAYED,
+            source_email_date="2026-12-16T10:00:00+00:00",
+        )
+    )
+    assert o2.order_id == o1.order_id and old2 == STATUS_IN_TRANSIT and ch2 is True
+    assert o2.status == STATUS_DELAYED
+
+    # Recovering to out_for_delivery when newer
+    o3, old3, ch3 = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="John Lewis",
+            items_summary="Order items",
+            order_number="JL-1",
+            status=STATUS_OUT_FOR_DELIVERY,
+            source_email_date="2026-12-17T08:00:00+00:00",
+        )
+    )
+    assert old3 == STATUS_DELAYED and ch3 is True and o3.status == STATUS_OUT_FOR_DELIVERY
+
+    # Cancelled always applies
+    o4, _, ch4 = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="John Lewis",
+            items_summary="Order items",
+            order_number="JL-1",
+            status=STATUS_CANCELLED,
+            source_email_date="2026-12-17T09:00:00+00:00",
+        )
+    )
+    assert ch4 is True and o4.status == STATUS_CANCELLED
+
+
+def test_auto_archive_and_sorting_and_arriving_today():
+    store = OrderStore(_FakeHass())
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+
+    store.add_manual_order(
+        retailer="NoDateShop",
+        items_summary="Thing",
+        status=STATUS_ORDERED,
+        expected_delivery_date=None,
+    )
+    store.add_manual_order(
+        retailer="OverdueShop",
+        items_summary="Late Parcel",
+        status=STATUS_IN_TRANSIT,
+        expected_delivery_date="2026-12-16",
+    )
+    today_order = store.add_manual_order(
+        retailer="TodayShop",
+        items_summary="Due Today",
+        status=STATUS_DISPATCHED,
+        expected_delivery_date="2026-12-19",
+    )
+
+    old_delivered = store.add_manual_order(
+        retailer="OldDeliv",
+        items_summary="Old Box",
+        status=STATUS_DELIVERED,
+    )
+    old_delivered.delivered_at = (now - timedelta(days=4)).isoformat()
+
+    recent_delivered = store.add_manual_order(
+        retailer="RecentDeliv",
+        items_summary="New Box",
+        status=STATUS_DELIVERED,
+    )
+    recent_delivered.delivered_at = (now - timedelta(days=1)).isoformat()
+
+    active = store.get_active_orders()
+    assert [o.retailer for o in active] == ["OverdueShop", "TodayShop", "NoDateShop"]
+
+    arriving = store.get_arriving_today(today=date(2026, 12, 19))
+    assert [o.order_id for o in arriving] == [today_order.order_id]
+
+    archived_count = store.auto_archive_delivered(archive_after_days=3, now=now)
+    assert archived_count == 1
+    assert old_delivered.archived is True
+    assert recent_delivered.archived is False
+    assert [o.order_id for o in store.get_delivered_recent()] == [recent_delivered.order_id]

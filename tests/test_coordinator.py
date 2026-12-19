@@ -1,0 +1,112 @@
+"""Unit tests for OrderTrackerCoordinator with mocked IMAP client."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from conftest import _FakeHass, load_fixture_bytes, run_async
+
+from custom_components.order_tracker.const import (
+    EVENT_STATUS_CHANGED,
+    STATUS_DELIVERED,
+    STATUS_DISPATCHED,
+)
+from custom_components.order_tracker.coordinator import OrderTrackerCoordinator
+from custom_components.order_tracker.imap_client import ImapAuthError
+from custom_components.order_tracker.parser import parse_eml_bytes
+
+
+class _FakeImapClient:
+    def __init__(self, messages, error: Exception | None = None) -> None:
+        self.messages = messages
+        self.error = error
+        self.calls = 0
+
+    async def async_fetch_new_emails(self, _hass, *, lookback_days, processed_ids):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return [m for m in self.messages if m.dedup_key not in processed_ids]
+
+
+def _make_entry(options=None):
+    return SimpleNamespace(
+        entry_id="test_entry_1",
+        data={
+            "imap_host": "imap.gmail.com",
+            "imap_port": 993,
+            "email": "test@example.com",
+            "password": "app-password",
+            "folder": "Orders",
+        },
+        options=options or {},
+    )
+
+
+def test_coordinator_ingests_merges_deduplicates_and_emits_events():
+    hass = _FakeHass()
+    msgs = [
+        parse_eml_bytes(load_fixture_bytes("amazon_uk_confirmation.eml"), uid="1"),
+        parse_eml_bytes(load_fixture_bytes("amazon_uk_dispatch.eml"), uid="2"),
+        parse_eml_bytes(load_fixture_bytes("shopify_jsonld_confirmation.eml"), uid="3"),
+        parse_eml_bytes(load_fixture_bytes("promo_newsletter.eml"), uid="4"),
+    ]
+    fake_imap = _FakeImapClient(msgs)
+    coordinator = OrderTrackerCoordinator(hass, _make_entry(), imap_client=fake_imap)
+
+    data = run_async(coordinator._async_update_data())
+    assert data["last_error"] is None
+    assert data["last_scan"] is not None
+    # Amazon (merged to 1) + Shopify (1); newsletter ignored
+    assert len(data["active"]) == 2
+
+    amz = next(o for o in data["active"] if o["retailer"] == "Amazon UK")
+    assert amz["status"] == STATUS_DISPATCHED
+    assert "Anker USB-C Cable 2m" in amz["items_summary"]
+
+    status_events = [e for e in hass.bus.events if e[0] == EVENT_STATUS_CHANGED]
+    # 3 events: Amazon ordered, Amazon dispatched, Shopify ordered
+    assert len(status_events) == 3
+
+    # Second scan must skip already processed Message-IDs and emit no duplicate events
+    hass.bus.events.clear()
+    data2 = run_async(coordinator._async_update_data())
+    assert len(data2["active"]) == 2
+    assert len(hass.bus.events) == 0
+
+
+def test_coordinator_surfaces_imap_errors_gracefully():
+    hass = _FakeHass()
+    fake_imap = _FakeImapClient([], error=ImapAuthError("Bad credentials"))
+    coordinator = OrderTrackerCoordinator(hass, _make_entry(), imap_client=fake_imap)
+
+    data = run_async(coordinator._async_update_data())
+    assert data["last_error"] == "Bad credentials"
+    assert data["last_scan"] is not None
+
+
+def test_coordinator_manual_crud_and_events():
+    hass = _FakeHass()
+    fake_imap = _FakeImapClient([])
+    coordinator = OrderTrackerCoordinator(hass, _make_entry(), imap_client=fake_imap)
+
+    order = run_async(
+        coordinator.async_add_order(
+            retailer="Boots",
+            items_summary="Thermometer",
+            expected_delivery_date="2026-12-22",
+        )
+    )
+    assert len(coordinator.data["active"]) == 1
+
+    delivered = run_async(coordinator.async_mark_delivered(order.order_id))
+    assert delivered is not None and delivered.status == STATUS_DELIVERED
+    assert len(coordinator.data["active"]) == 0
+    assert len(coordinator.data["delivered_recent"]) == 1
+
+    archived = run_async(coordinator.async_archive_order(order.order_id))
+    assert archived is not None and archived.archived is True
+    assert len(coordinator.data["delivered_recent"]) == 0
+
+    event_types = [e[0] for e in hass.bus.events]
+    assert event_types == [EVENT_STATUS_CHANGED, EVENT_STATUS_CHANGED]

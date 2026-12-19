@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns='http://www.w3.org/2005/Atom' xmlns:apps='http://schemas.google.com/apps/2006'>
+  <title>Mail Filters</title>
+  <entry>
+    <category term='filter'></category>
+    <title>Mail Filter</title>
+    <content></content>
+    <apps:property name='hasTheWord' value='("order confirmation" OR "your order" OR "thank you for your order" OR "order dispatched" OR "has been dispatched" OR "out for delivery" OR "due today" OR "has been delivered" OR "tracking number" OR "parcel number" OR from:(amazon.co.uk OR ebay.co.uk OR royalmail.com OR evri.com OR dpd.co.uk OR yodel.co.uk OR dhl.com OR ups.com OR fedex.com OR inpost.co.uk)) -unsubscribe -subject:(newsletter OR "flash sale" OR "% off")'/>
+    <apps:property name='label' value='Orders'/>
+    <apps:property name='shouldNeverSpam' value='true'/>
+  </entry>
+</feed>

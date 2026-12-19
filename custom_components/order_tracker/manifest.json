@@ -1,0 +1,11 @@
+{
+  "domain": "order_tracker",
+  "name": "Order Tracker",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http", "frontend"],
+  "documentation": "https://github.com/jenniwren1010/ha-order-tracker",
+  "iot_class": "cloud_polling",
+  "requirements": [],
+  "version": "1.0.0"
+}

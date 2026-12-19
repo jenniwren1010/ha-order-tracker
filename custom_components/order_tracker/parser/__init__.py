@@ -1,0 +1,117 @@
+"""Three-tier order email extraction pipeline."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..const import AI_MODE_NONE
+from .llm_extractor import HttpPostFn, extract_with_llm
+from .models import (
+    CustomRule,
+    EmailParseResult,
+    RawEmailMessage,
+    parse_custom_rules,
+    parse_eml_bytes,
+    parse_ignored_senders,
+)
+from .schema_org import parse_schema_org
+from .uk_rules import parse_uk_rules
+
+LLM_CONFIDENCE_THRESHOLD = 0.75
+
+
+def _merge_enrichment(primary: EmailParseResult, secondary: EmailParseResult | None) -> EmailParseResult:
+    """Fill missing fields on a Tier 1 result using Tier 2 details."""
+    if secondary is None:
+        return primary
+    if not primary.expected_delivery_date and secondary.expected_delivery_date:
+        primary.expected_delivery_date = secondary.expected_delivery_date
+    if not primary.delivery_window and secondary.delivery_window:
+        primary.delivery_window = secondary.delivery_window
+    if not primary.carrier and secondary.carrier:
+        primary.carrier = secondary.carrier
+    if not primary.tracking_number and secondary.tracking_number:
+        primary.tracking_number = secondary.tracking_number
+    if not primary.tracking_url and secondary.tracking_url:
+        primary.tracking_url = secondary.tracking_url
+    if not primary.order_number and secondary.order_number:
+        primary.order_number = secondary.order_number
+    if primary.items_summary == "Order items" and secondary.items_summary != "Order items":
+        primary.items_summary = secondary.items_summary
+    return primary
+
+
+def _needs_llm_fallback(result: EmailParseResult | None) -> bool:
+    if result is None:
+        return True
+    if result.confidence < LLM_CONFIDENCE_THRESHOLD:
+        return True
+    if not result.retailer or result.retailer == "Unknown Retailer":
+        return True
+    if not result.expected_delivery_date and result.status not in ("delivered", "cancelled"):
+        return True
+    return False
+
+
+async def parse_email(
+    email_msg: RawEmailMessage,
+    *,
+    ai_mode: str = AI_MODE_NONE,
+    ai_endpoint: str = "",
+    ai_model: str = "",
+    ai_api_key: str = "",
+    ignored_senders: str | list[str] | None = None,
+    custom_rules: str | list[CustomRule] | None = None,
+    session: Any | None = None,
+    http_post: HttpPostFn | None = None,
+) -> EmailParseResult | None:
+    """Run the 3-tier extraction pipeline on a RawEmailMessage."""
+    # Ignored sender check
+    sender_low = (email_msg.sender or "").lower()
+    for pattern in parse_ignored_senders(ignored_senders):
+        if pattern in sender_low:
+            return None
+
+    parsed_rules = parse_custom_rules(custom_rules)
+
+    # Tier 1: Schema.org JSON-LD / Microdata
+    tier1 = parse_schema_org(email_msg)
+    # Tier 2: UK courier & retailer rule engine
+    tier2 = parse_uk_rules(email_msg, custom_rules=parsed_rules)
+
+    best: EmailParseResult | None = None
+    if tier1 is not None:
+        best = _merge_enrichment(tier1, tier2)
+    elif tier2 is not None:
+        best = tier2
+
+    # Tier 3: Optional AI fallback when configured and confidence/fields are insufficient
+    if ai_mode and ai_mode != AI_MODE_NONE and _needs_llm_fallback(best):
+        tier3 = await extract_with_llm(
+            email_msg,
+            ai_mode=ai_mode,
+            endpoint=ai_endpoint,
+            model=ai_model,
+            api_key=ai_api_key,
+            session=session,
+            http_post=http_post,
+        )
+        if tier3 is not None:
+            if best is None or tier3.confidence >= best.confidence:
+                best = _merge_enrichment(tier3, best)
+            else:
+                best = _merge_enrichment(best, tier3)
+
+    return best
+
+
+__all__ = [
+    "EmailParseResult",
+    "RawEmailMessage",
+    "CustomRule",
+    "parse_email",
+    "parse_eml_bytes",
+    "parse_schema_org",
+    "parse_uk_rules",
+    "extract_with_llm",
+]

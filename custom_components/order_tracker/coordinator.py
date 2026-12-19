@@ -1,0 +1,273 @@
+"""DataUpdateCoordinator for Home Assistant Order Tracker."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import logging
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+from .const import (
+    CONF_AI_API_KEY,
+    CONF_AI_ENDPOINT,
+    CONF_AI_MODE,
+    CONF_AI_MODEL,
+    CONF_AUTO_ARCHIVE_DAYS,
+    CONF_CUSTOM_RULES,
+    CONF_IGNORED_SENDERS,
+    CONF_LOOKBACK_DAYS,
+    CONF_SCAN_INTERVAL,
+    DEFAULT_AI_MODE,
+    DEFAULT_AUTO_ARCHIVE_DAYS,
+    DEFAULT_CUSTOM_RULES,
+    DEFAULT_IGNORED_SENDERS,
+    DEFAULT_LOOKBACK_DAYS,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    EVENT_STATUS_CHANGED,
+    STATUS_ORDERED,
+)
+from .imap_client import ImapEmailClient, ImapError, build_client_from_config
+from .parser import parse_email
+from .parser.models import Order, utc_now_iso
+from .store import OrderStore
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Coordinates scheduled IMAP scans, parsing, persistence, and events."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        *,
+        store: OrderStore | None = None,
+        imap_client: ImapEmailClient | None = None,
+        http_post: Any | None = None,
+    ) -> None:
+        self.entry = entry
+        self.options = dict(entry.options or {})
+        scan_minutes = int(self.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
+
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=timedelta(minutes=max(1, scan_minutes)),
+        )
+
+        self.store = store if store is not None else OrderStore(hass)
+        self.imap_client = imap_client if imap_client is not None else build_client_from_config(entry.data)
+        self._http_post = http_post
+        self._initialized = False
+
+    async def async_initialize(self) -> None:
+        """Load persistent state once before first refresh."""
+        if self._initialized:
+            return
+        await self.store.async_load()
+        self.store.auto_archive_delivered(self._auto_archive_days)
+        self._initialized = True
+        self.data = self.store.build_snapshot()
+
+    @property
+    def _lookback_days(self) -> int:
+        return int(self.options.get(CONF_LOOKBACK_DAYS, DEFAULT_LOOKBACK_DAYS))
+
+    @property
+    def _auto_archive_days(self) -> int:
+        return int(self.options.get(CONF_AUTO_ARCHIVE_DAYS, DEFAULT_AUTO_ARCHIVE_DAYS))
+
+    def _fire_status_changed(self, order: Order, old_status: str | None) -> None:
+        payload = {
+            "order_id": order.order_id,
+            "retailer": order.retailer,
+            "items_summary": order.items_summary,
+            "old_status": old_status,
+            "new_status": order.status,
+            "expected_delivery_date": order.expected_delivery_date,
+            "carrier": order.carrier,
+            "tracking_url": order.tracking_url,
+        }
+        self.hass.bus.async_fire(EVENT_STATUS_CHANGED, payload)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fetch new emails, run 3-tier parsing, merge into store, and emit events."""
+        await self.async_initialize()
+
+        try:
+            emails = await self.imap_client.async_fetch_new_emails(
+                self.hass,
+                lookback_days=self._lookback_days,
+                processed_ids=set(self.store.processed_ids),
+            )
+        except (ImapError, TimeoutError, OSError) as err:
+            _LOGGER.warning("Order Tracker IMAP scan error: %s", err)
+            self.store.last_error = str(err)
+            self.store.last_scan = utc_now_iso()
+            await self.store.async_save()
+            return self.store.build_snapshot()
+        except Exception as err:
+            _LOGGER.exception("Unexpected Order Tracker scan failure: %s", err)
+            self.store.last_error = f"Unexpected scan error: {err}"
+            self.store.last_scan = utc_now_iso()
+            await self.store.async_save()
+            return self.store.build_snapshot()
+
+        session = None
+        ai_mode = str(self.options.get(CONF_AI_MODE, DEFAULT_AI_MODE))
+        if ai_mode != DEFAULT_AI_MODE and self._http_post is None:
+            try:
+                session = async_get_clientsession(self.hass)
+            except Exception:
+                session = None
+
+        ai_endpoint = str(self.options.get(CONF_AI_ENDPOINT, ""))
+        ai_model = str(self.options.get(CONF_AI_MODEL, ""))
+        ai_api_key = str(self.options.get(CONF_AI_API_KEY, ""))
+        ignored_senders = str(self.options.get(CONF_IGNORED_SENDERS, DEFAULT_IGNORED_SENDERS))
+        custom_rules = str(self.options.get(CONF_CUSTOM_RULES, DEFAULT_CUSTOM_RULES))
+
+        status_events: list[tuple[Order, str | None]] = []
+
+        for email_msg in emails:
+            dedup_key = email_msg.dedup_key
+            if self.store.is_processed(dedup_key):
+                continue
+            try:
+                result = await parse_email(
+                    email_msg,
+                    ai_mode=ai_mode,
+                    ai_endpoint=ai_endpoint,
+                    ai_model=ai_model,
+                    ai_api_key=ai_api_key,
+                    ignored_senders=ignored_senders,
+                    custom_rules=custom_rules,
+                    session=session,
+                    http_post=self._http_post,
+                )
+            except Exception as err:
+                _LOGGER.warning("Failed parsing email '%s': %s", email_msg.subject, err)
+                self.store.mark_processed(dedup_key)
+                continue
+
+            if result is not None:
+                order, old_status, changed = self.store.upsert_from_parse_result(
+                    result,
+                    email_id=dedup_key,
+                )
+                if changed:
+                    status_events.append((order, old_status))
+
+            self.store.mark_processed(dedup_key)
+
+        self.store.auto_archive_delivered(self._auto_archive_days)
+        self.store.last_scan = utc_now_iso()
+        self.store.last_error = None
+        await self.store.async_save()
+
+        for order, old_status in status_events:
+            self._fire_status_changed(order, old_status)
+
+        return self.store.build_snapshot()
+
+    async def async_scan_now(self) -> None:
+        """Trigger an immediate IMAP scan."""
+        await self.async_refresh()
+
+    async def async_add_order(
+        self,
+        *,
+        retailer: str,
+        items_summary: str,
+        status: str = STATUS_ORDERED,
+        expected_delivery_date: str | None = None,
+        delivery_window: str | None = None,
+        carrier: str | None = None,
+        tracking_number: str | None = None,
+        tracking_url: str | None = None,
+        order_number: str | None = None,
+    ) -> Order:
+        """Manually add an order and notify listeners."""
+        await self.async_initialize()
+        order = self.store.add_manual_order(
+            retailer=retailer,
+            items_summary=items_summary,
+            status=status,
+            expected_delivery_date=expected_delivery_date,
+            delivery_window=delivery_window,
+            carrier=carrier,
+            tracking_number=tracking_number,
+            tracking_url=tracking_url,
+            order_number=order_number,
+        )
+        await self.store.async_save()
+        self._fire_status_changed(order, None)
+        self.async_set_updated_data(self.store.build_snapshot())
+        return order
+
+    async def async_update_order(
+        self,
+        order_id: str,
+        *,
+        status: str | None = None,
+        items_summary: str | None = None,
+        expected_delivery_date: str | None = None,
+        carrier: str | None = None,
+        tracking_url: str | None = None,
+        delivery_window: str | None = None,
+    ) -> Order | None:
+        """Manually update an existing order."""
+        await self.async_initialize()
+        order, old_status = self.store.update_order(
+            order_id,
+            status=status,
+            items_summary=items_summary,
+            expected_delivery_date=expected_delivery_date,
+            carrier=carrier,
+            tracking_url=tracking_url,
+            delivery_window=delivery_window,
+        )
+        if order is None:
+            return None
+        await self.store.async_save()
+        if old_status != order.status:
+            self._fire_status_changed(order, old_status)
+        self.async_set_updated_data(self.store.build_snapshot())
+        return order
+
+    async def async_mark_delivered(self, order_id: str) -> Order | None:
+        """Mark an order as delivered."""
+        await self.async_initialize()
+        order, old_status = self.store.mark_delivered(order_id)
+        if order is None:
+            return None
+        await self.store.async_save()
+        if old_status != order.status:
+            self._fire_status_changed(order, old_status)
+        self.async_set_updated_data(self.store.build_snapshot())
+        return order
+
+    async def async_archive_order(self, order_id: str) -> Order | None:
+        """Archive a single order."""
+        await self.async_initialize()
+        order = self.store.archive_order(order_id)
+        if order is None:
+            return None
+        await self.store.async_save()
+        self.async_set_updated_data(self.store.build_snapshot())
+        return order
+
+    async def async_clear_delivered(self) -> int:
+        """Archive all delivered orders."""
+        await self.async_initialize()
+        count = self.store.clear_delivered()
+        await self.store.async_save()
+        self.async_set_updated_data(self.store.build_snapshot())
+        return count

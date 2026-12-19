@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Order Tracker Card — Local Preview</title>
+  <style>
+    :root {
+      --primary-background-color: #f4f6f8;
+      --card-background-color: #ffffff;
+      --secondary-background-color: #f0f2f5;
+      --primary-text-color: #1f2328;
+      --secondary-text-color: #5c6670;
+      --divider-color: rgba(0, 0, 0, 0.12);
+      --primary-color: #039be5;
+      --info-color: #0277bd;
+      --warning-color: #ef6c00;
+      --error-color: #c62828;
+      --success-color: #2e7d32;
+      --ha-card-border-radius: 12px;
+      --ha-card-box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+    }
+
+    body.dark {
+      --primary-background-color: #111418;
+      --card-background-color: #1c2128;
+      --secondary-background-color: #262c36;
+      --primary-text-color: #e6edf3;
+      --secondary-text-color: #9aa4b2;
+      --divider-color: rgba(255, 255, 255, 0.12);
+      --primary-color: #4fc3f7;
+      --info-color: #29b6f6;
+      --warning-color: #ffb74d;
+      --error-color: #ef5350;
+      --success-color: #66bb6a;
+      --ha-card-box-shadow: 0 4px 18px rgba(0, 0, 0, 0.4);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--primary-background-color);
+      color: var(--primary-text-color);
+      font-family: Roboto, system-ui, -apple-system, sans-serif;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--card-background-color);
+      border: 1px solid var(--divider-color);
+      border-radius: 12px;
+    }
+
+    .toolbar h1 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+    }
+
+    .controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .ctrl-btn {
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--divider-color);
+      background: var(--secondary-background-color);
+      color: var(--primary-text-color);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .ctrl-btn:hover {
+      border-color: var(--primary-color);
+    }
+
+    .log-panel {
+      background: var(--card-background-color);
+      border: 1px solid var(--divider-color);
+      border-radius: 12px;
+      padding: 12px 16px;
+    }
+
+    .log-panel h2 {
+      margin: 0 0 8px;
+      font-size: 0.85rem;
+      color: var(--secondary-text-color);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    #service-log {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 0.8rem;
+      color: var(--secondary-text-color);
+      max-height: 150px;
+      overflow-y: auto;
+    }
+
+    #service-log li {
+      margin-bottom: 4px;
+    }
+
+    @media (max-width: 480px) {
+      body {
+        padding: 10px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="toolbar">
+      <h1>Home Assistant Order Tracker — Preview</h1>
+      <div class="controls">
+        <button id="theme-toggle" class="ctrl-btn" type="button">Switch to Dark Theme</button>
+        <button id="compact-toggle" class="ctrl-btn" type="button">Toggle Compact Mode</button>
+      </div>
+    </div>
+
+    <div id="card-mount"></div>
+
+    <div class="log-panel">
+      <h2>Mock Service Call Log</h2>
+      <ul id="service-log">
+        <li>Ready — interact with tabs, + Add, Track, Mark Delivered, or Archive.</li>
+      </ul>
+    </div>
+  </div>
+
+  <script type="module">
+    import "../custom_components/order_tracker/frontend/order-tracker-card.js";
+
+    function isoOffset(daysOffset) {
+      const dt = new Date();
+      dt.setDate(dt.getDate() + daysOffset);
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, "0");
+      const d = String(dt.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+
+    let orders = [
+      {
+        order_id: "ord-dpd-today",
+        retailer: "Currys",
+        items_summary: "Ninja Dual Zone Air Fryer",
+        order_number: "CUR-774821",
+        status: "out_for_delivery",
+        expected_delivery_date: isoOffset(0),
+        delivery_window: "11:00–12:00",
+        carrier: "DPD",
+        tracking_number: "15501234567890",
+        tracking_url: "https://track.dpd.co.uk/search?reference=15501234567890",
+        archived: false,
+      },
+      {
+        order_id: "ord-rm-overdue",
+        retailer: "Waterstones",
+        items_summary: "Hardback Novel + 1 more",
+        order_number: "WS-99321",
+        status: "in_transit",
+        expected_delivery_date: isoOffset(-3),
+        delivery_window: null,
+        carrier: "Royal Mail",
+        tracking_number: "GB123456789GB",
+        tracking_url: "https://www.royalmail.com/track-your-item#/tracking-results/GB123456789GB",
+        archived: false,
+      },
+      {
+        order_id: "ord-amz-tomorrow",
+        retailer: "Amazon UK",
+        items_summary: "Anker USB-C Charger Cable 2m + 1 more",
+        order_number: "204-8821940-5512345",
+        status: "dispatched",
+        expected_delivery_date: isoOffset(1),
+        delivery_window: null,
+        carrier: "Amazon Logistics",
+        tracking_number: "UK1234567890",
+        tracking_url: null,
+        archived: false,
+      },
+      {
+        order_id: "ord-boots-delayed",
+        retailer: "Boots",
+        items_summary: "Winter Skincare Gift Set",
+        order_number: "BT-441028",
+        status: "delayed",
+        expected_delivery_date: isoOffset(2),
+        delivery_window: null,
+        carrier: "Yodel",
+        tracking_number: "JD00022123456789",
+        tracking_url: "https://www.yodel.co.uk/tracking/JD00022123456789",
+        archived: false,
+      },
+      {
+        order_id: "ord-jl-tbc",
+        retailer: "John Lewis",
+        items_summary: "Sage Precision Brewer Thermal Coffee Maker (Brushed Stainless Steel)",
+        order_number: "JL-5582910",
+        status: "ordered",
+        expected_delivery_date: null,
+        delivery_window: null,
+        carrier: null,
+        tracking_number: null,
+        tracking_url: null,
+        archived: false,
+      },
+      {
+        order_id: "ord-shopify-transit",
+        retailer: "Peak Brew Roasters",
+        items_summary: "Monmouth Blend Beans 1kg",
+        order_number: "PB-1042",
+        status: "in_transit",
+        expected_delivery_date: isoOffset(3),
+        delivery_window: null,
+        carrier: "Evri",
+        tracking_number: "H001234567890123",
+        tracking_url: "https://www.evri.com/track/parcel/H001234567890123",
+        archived: false,
+      },
+      {
+        order_id: "ord-evri-delivered",
+        retailer: "Argos",
+        items_summary: "Philips Hue Smart Bulb Starter Kit",
+        order_number: "ARG-33194",
+        status: "delivered",
+        expected_delivery_date: isoOffset(-1),
+        delivered_at: new Date(Date.now() - 86400000).toISOString(),
+        delivery_window: null,
+        carrier: "Evri",
+        tracking_number: "H009876543210987",
+        tracking_url: "https://www.evri.com/track/parcel/H009876543210987",
+        archived: false,
+      },
+    ];
+
+    const logEl = document.getElementById("service-log");
+    function appendLog(msg) {
+      const li = document.createElement("li");
+      const time = new Date().toLocaleTimeString("en-GB");
+      li.textContent = `[${time}] ${msg}`;
+      logEl.prepend(li);
+    }
+
+    const card = document.createElement("order-tracker-card");
+    let isCompact = false;
+    card.setConfig({
+      title: "Orders",
+      entity: "sensor.order_tracker_active",
+      compact: isCompact,
+    });
+    document.getElementById("card-mount").appendChild(card);
+
+    function syncHass() {
+      const todayIso = isoOffset(0);
+      const active = orders
+        .filter((o) => !o.archived && o.status !== "delivered")
+        .sort((a, b) => {
+          if (!a.expected_delivery_date && !b.expected_delivery_date) return 0;
+          if (!a.expected_delivery_date) return 1;
+          if (!b.expected_delivery_date) return -1;
+          return a.expected_delivery_date.localeCompare(b.expected_delivery_date);
+        });
+      const arrivingToday = active.filter(
+        (o) => o.status !== "cancelled" && (o.expected_delivery_date === todayIso || o.status === "out_for_delivery")
+      );
+      const delivered = orders
+        .filter((o) => !o.archived && o.status === "delivered")
+        .sort((a, b) => (b.delivered_at || "").localeCompare(a.delivered_at || ""));
+
+      const counts = {};
+      for (const o of orders) {
+        if (!o.archived) counts[o.status] = (counts[o.status] || 0) + 1;
+      }
+
+      card.hass = {
+        states: {
+          "sensor.order_tracker_active": {
+            state: String(active.length),
+            attributes: {
+              orders: active,
+              last_scan: new Date().toISOString(),
+              last_error: null,
+              counts_by_status: counts,
+            },
+          },
+          "sensor.order_tracker_arriving_today": {
+            state: String(arrivingToday.length),
+            attributes: { orders: arrivingToday },
+          },
+          "sensor.order_tracker_delivered_recent": {
+            state: String(delivered.length),
+            attributes: { orders: delivered },
+          },
+        },
+        callService: async (domain, service, data) => {
+          appendLog(`${domain}.${service}(${JSON.stringify(data || {})})`);
+          if (service === "add_order") {
+            orders.push({
+              order_id: `ord-manual-${Date.now()}`,
+              retailer: data.retailer,
+              items_summary: data.items_summary,
+              order_number: null,
+              status: data.status || "ordered",
+              expected_delivery_date: data.expected_delivery_date || null,
+              delivered_at: data.status === "delivered" ? new Date().toISOString() : null,
+              delivery_window: null,
+              carrier: data.carrier || null,
+              tracking_number: null,
+              tracking_url: data.tracking_url || null,
+              archived: false,
+            });
+          } else if (service === "mark_delivered") {
+            const target = orders.find((o) => o.order_id === data.order_id);
+            if (target) {
+              target.status = "delivered";
+              target.delivered_at = new Date().toISOString();
+            }
+          } else if (service === "archive_order") {
+            const target = orders.find((o) => o.order_id === data.order_id);
+            if (target) target.archived = true;
+          } else if (service === "clear_delivered") {
+            for (const o of orders) {
+              if (o.status === "delivered") o.archived = true;
+            }
+          }
+          syncHass();
+        },
+      };
+    }
+
+    syncHass();
+
+    const themeBtn = document.getElementById("theme-toggle");
+    themeBtn.addEventListener("click", () => {
+      document.body.classList.toggle("dark");
+      themeBtn.textContent = document.body.classList.contains("dark")
+        ? "Switch to Light Theme"
+        : "Switch to Dark Theme";
+    });
+
+    document.getElementById("compact-toggle").addEventListener("click", () => {
+      isCompact = !isCompact;
+      card.setConfig({
+        title: "Orders",
+        entity: "sensor.order_tracker_active",
+        compact: isCompact,
+      });
+      syncHass();
+    });
+  </script>
+</body>
+</html>

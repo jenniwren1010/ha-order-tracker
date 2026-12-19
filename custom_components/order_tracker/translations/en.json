@@ -1,0 +1,58 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Email Account",
+        "description": "Connect a mailbox over IMAP (read-only). For Gmail, use imap.gmail.com, port 993, a Google App Password, and your Orders label (or INBOX).",
+        "data": {
+          "imap_host": "IMAP host",
+          "imap_port": "IMAP port",
+          "email": "Email address",
+          "password": "Password / App Password",
+          "folder": "IMAP folder / Gmail label"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to the IMAP server. Check host, port, and network access.",
+      "invalid_auth": "Authentication failed. For Gmail, make sure you are using a 16-character App Password.",
+      "invalid_folder": "The specified folder/label was not found in your mailbox.",
+      "unknown": "An unexpected error occurred while testing the IMAP connection."
+    },
+    "abort": {
+      "already_configured": "This email account and folder are already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Order Tracker Options",
+        "description": "Configure polling schedule, archiving, optional AI fallback (Google Gemini or local Ollama), ignored senders, and custom keyword rules (one per line: sender|subject|retailer|status).",
+        "data": {
+          "scan_interval": "Scan interval (minutes)",
+          "lookback_days": "Email lookback window (days)",
+          "auto_archive_days": "Auto-archive delivered orders after (days)",
+          "ai_mode": "AI fallback parser",
+          "ai_endpoint": "AI endpoint URL (for Ollama or custom Gemini base URL)",
+          "ai_model": "AI model name",
+          "ai_api_key": "AI API key (for Google Gemini)",
+          "ignored_senders": "Ignored senders (comma-separated domains or addresses)",
+          "custom_rules": "Custom keyword rules (sender|subject|retailer|status)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "active": {
+        "name": "Active"
+      },
+      "arriving_today": {
+        "name": "Arriving Today"
+      },
+      "delivered_recent": {
+        "name": "Delivered Recent"
+      }
+    }
+  }
+}
