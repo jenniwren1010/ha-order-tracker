@@ -1,16 +1,17 @@
 /**
  * Home Assistant Local Order Tracker Card
- * Zero-dependency ES module custom Lovelace card.
+ * Zero-dependency ES module custom Lovelace card with sort, filter,
+ * and mandatory user receipt confirmation before archiving.
  */
 
 const STATUS_META = {
-  ordered: { label: "Ordered", color: "var(--primary-color, #03a9f4)" },
-  dispatched: { label: "Dispatched", color: "var(--info-color, #0288d1)" },
-  in_transit: { label: "In Transit", color: "var(--primary-color, #1976d2)" },
-  out_for_delivery: { label: "Out for Delivery", color: "var(--warning-color, #f57c00)" },
-  delayed: { label: "Delayed", color: "var(--error-color, #d32f2f)" },
-  cancelled: { label: "Cancelled", color: "var(--secondary-text-color, #757575)" },
-  delivered: { label: "Delivered", color: "var(--success-color, #2e7d32)" },
+  ordered: { label: "Ordered", color: "var(--primary-color, #03a9f4)", rank: 1 },
+  dispatched: { label: "Dispatched", color: "var(--info-color, #0288d1)", rank: 2 },
+  in_transit: { label: "In Transit", color: "var(--primary-color, #1976d2)", rank: 3 },
+  out_for_delivery: { label: "Out for Delivery", color: "var(--warning-color, #f57c00)", rank: 4 },
+  delayed: { label: "Delayed", color: "var(--error-color, #d32f2f)", rank: 0 },
+  delivered: { label: "Delivered", color: "var(--success-color, #2e7d32)", rank: 5 },
+  cancelled: { label: "Cancelled", color: "var(--secondary-text-color, #757575)", rank: 6 },
 };
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -40,6 +41,12 @@ function parseLocalDate(isoDate) {
 function getTodayLocal() {
   const now = new Date();
   return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function getDaysDiff(order, referenceToday) {
+  const eta = parseLocalDate(order.expected_delivery_date);
+  if (!eta) return null;
+  return Math.round((eta.getTime() - referenceToday.getTime()) / 86400000);
 }
 
 function formatDayMonth(dt) {
@@ -103,6 +110,10 @@ class OrderTrackerCard extends HTMLElement {
       compact: false,
     };
     this._activeTab = "active";
+    this._filterStatus = "all";
+    this._filterCompany = "all";
+    this._filterDue = "all";
+    this._sortBy = "eta_asc";
     this._showAddForm = false;
     this._isRefreshing = false;
     this._formDraft = {
@@ -159,7 +170,7 @@ class OrderTrackerCard extends HTMLElement {
 
   getCardSize() {
     const orders = this._getFilteredOrders();
-    return Math.max(3, Math.min(8, 2 + orders.length));
+    return Math.max(3, Math.min(9, 3 + orders.length));
   }
 
   _getEntityState(entityId) {
@@ -179,20 +190,30 @@ class OrderTrackerCard extends HTMLElement {
     return Array.isArray(list) ? list : [];
   }
 
+  _getAllOrders() {
+    const seen = new Set();
+    const combined = [];
+    for (const order of [...this._getActiveOrders(), ...this._getDeliveredOrders()]) {
+      if (!order || order.archived) continue;
+      const key = order.order_id || `${order.retailer}-${order.order_number}-${order.items_summary}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(order);
+    }
+    return combined;
+  }
+
   _getArrivingOrders() {
     const st = this._getEntityState(this._config.arriving_entity);
     if (Array.isArray(st?.attributes?.orders)) {
       return st.attributes.orders;
     }
-    // Fallback filter over active orders if arriving entity isn't present
     const today = getTodayLocal();
     return this._getActiveOrders().filter((order) => {
       if (order.status === "cancelled") return false;
       if (order.status === "out_for_delivery") return true;
-      const eta = parseLocalDate(order.expected_delivery_date);
-      if (!eta) return false;
-      const diffDays = Math.round((eta.getTime() - today.getTime()) / 86400000);
-      return diffDays <= 2;
+      const diffDays = getDaysDiff(order, today);
+      return diffDays !== null && diffDays === 0;
     });
   }
 
@@ -201,17 +222,110 @@ class OrderTrackerCard extends HTMLElement {
     return this._getActiveOrders().filter((order) => {
       if (order.status === "cancelled") return false;
       if (order.status === "out_for_delivery") return true;
-      const eta = parseLocalDate(order.expected_delivery_date);
-      if (!eta) return false;
-      const diffDays = Math.round((eta.getTime() - today.getTime()) / 86400000);
-      return diffDays <= 2;
+      const diffDays = getDaysDiff(order, today);
+      return diffDays !== null && diffDays <= 2;
     });
   }
 
-  _getFilteredOrders() {
+  _getTabBaseOrders() {
+    if (this._activeTab === "all") return this._getAllOrders();
     if (this._activeTab === "delivered") return this._getDeliveredOrders();
     if (this._activeTab === "arriving") return this._getArrivingSoonOrders();
     return this._getActiveOrders();
+  }
+
+  _matchesFilters(order, today) {
+    if (this._filterStatus !== "all" && order.status !== this._filterStatus) {
+      return false;
+    }
+    if (this._filterCompany !== "all" && String(order.retailer || "") !== this._filterCompany) {
+      return false;
+    }
+    if (this._filterDue !== "all") {
+      const diffDays = getDaysDiff(order, today);
+      const isDone = order.status === "delivered" || order.status === "cancelled";
+      if (this._filterDue === "overdue") {
+        if (isDone || diffDays === null || diffDays >= 0) return false;
+      } else if (this._filterDue === "today") {
+        if (isDone) return false;
+        if (diffDays !== 0 && order.status !== "out_for_delivery") return false;
+      } else if (this._filterDue === "next_3") {
+        if (isDone || diffDays === null || diffDays < 0 || diffDays > 3) return false;
+      } else if (this._filterDue === "this_week") {
+        if (isDone || diffDays === null || diffDays < 0 || diffDays > 7) return false;
+      } else if (this._filterDue === "tbc") {
+        if (isDone || order.expected_delivery_date) return false;
+      }
+    }
+    return true;
+  }
+
+  _sortOrders(list) {
+    const copy = [...list];
+    const cmpEtaAsc = (a, b) => {
+      const da = a.expected_delivery_date || "";
+      const db = b.expected_delivery_date || "";
+      if (!da && !db) return (a.retailer || "").localeCompare(b.retailer || "");
+      if (!da) return 1;
+      if (!db) return -1;
+      return da.localeCompare(db) || (a.retailer || "").localeCompare(b.retailer || "");
+    };
+    const cmpEtaDesc = (a, b) => {
+      const da = a.expected_delivery_date || "";
+      const db = b.expected_delivery_date || "";
+      if (!da && !db) return (a.retailer || "").localeCompare(b.retailer || "");
+      if (!da) return 1;
+      if (!db) return -1;
+      return db.localeCompare(da) || (a.retailer || "").localeCompare(b.retailer || "");
+    };
+
+    if (this._sortBy === "eta_desc") {
+      copy.sort(cmpEtaDesc);
+    } else if (this._sortBy === "company_asc") {
+      copy.sort(
+        (a, b) =>
+          (a.retailer || "").localeCompare(b.retailer || "") ||
+          cmpEtaAsc(a, b)
+      );
+    } else if (this._sortBy === "status") {
+      copy.sort((a, b) => {
+        const ra = STATUS_META[a.status]?.rank ?? 99;
+        const rb = STATUS_META[b.status]?.rank ?? 99;
+        return ra - rb || cmpEtaAsc(a, b);
+      });
+    } else if (this._sortBy === "updated_desc") {
+      copy.sort((a, b) => {
+        const ua = a.updated_at || a.last_email_date || a.delivered_at || a.created_at || "";
+        const ub = b.updated_at || b.last_email_date || b.delivered_at || b.created_at || "";
+        return ub.localeCompare(ua) || (a.retailer || "").localeCompare(b.retailer || "");
+      });
+    } else {
+      copy.sort(cmpEtaAsc);
+    }
+    return copy;
+  }
+
+  _getFilteredOrders() {
+    const today = getTodayLocal();
+    const base = this._getTabBaseOrders();
+    const filtered = base.filter((order) => this._matchesFilters(order, today));
+    return this._sortOrders(filtered);
+  }
+
+  _getCompanyOptions() {
+    const companies = new Set();
+    for (const order of this._getAllOrders()) {
+      if (order.retailer) companies.add(String(order.retailer));
+    }
+    return Array.from(companies).sort((a, b) => a.localeCompare(b));
+  }
+
+  _hasActiveFilters() {
+    return (
+      this._filterStatus !== "all" ||
+      this._filterCompany !== "all" ||
+      this._filterDue !== "all"
+    );
   }
 
   _computeSignature() {
@@ -223,6 +337,10 @@ class OrderTrackerCard extends HTMLElement {
       d: delivSt?.attributes || null,
       r: arrSt?.attributes || null,
       t: this._activeTab,
+      fs: this._filterStatus,
+      fc: this._filterCompany,
+      fd: this._filterDue,
+      sb: this._sortBy,
       f: this._showAddForm,
       c: this._config,
     });
@@ -334,11 +452,58 @@ class OrderTrackerCard extends HTMLElement {
       });
     }
 
-    for (const btn of root.querySelectorAll('[data-action="mark-delivered"]')) {
+    const filterStatus = root.querySelector("#filter-status");
+    if (filterStatus) {
+      filterStatus.addEventListener("change", (e) => {
+        this._filterStatus = e.target.value || "all";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const filterCompany = root.querySelector("#filter-company");
+    if (filterCompany) {
+      filterCompany.addEventListener("change", (e) => {
+        this._filterCompany = e.target.value || "all";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const filterDue = root.querySelector("#filter-due");
+    if (filterDue) {
+      filterDue.addEventListener("change", (e) => {
+        this._filterDue = e.target.value || "all";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const sortBy = root.querySelector("#sort-by");
+    if (sortBy) {
+      sortBy.addEventListener("change", (e) => {
+        this._sortBy = e.target.value || "eta_asc";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const clearFiltersBtn = root.querySelector('[data-action="clear-filters"]');
+    if (clearFiltersBtn) {
+      clearFiltersBtn.addEventListener("click", () => {
+        this._filterStatus = "all";
+        this._filterCompany = "all";
+        this._filterDue = "all";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    for (const btn of root.querySelectorAll('[data-action="confirm-received"]')) {
       btn.addEventListener("click", async () => {
         const orderId = btn.getAttribute("data-order-id");
         if (orderId) {
-          await this._callService("mark_delivered", { order_id: orderId });
+          await this._callService("confirm_received", { order_id: orderId });
         }
       });
     }
@@ -372,7 +537,8 @@ class OrderTrackerCard extends HTMLElement {
     if (order.delivery_window) secondaryParts.push(order.delivery_window);
     const secondaryText = secondaryParts.join(" · ");
 
-    const isDelivered = order.status === "delivered";
+    const isConfirmed = order.receipt_confirmed === true;
+    const isCourierDeliveredUnconfirmed = order.status === "delivered" && !isConfirmed;
     const etaClasses = [
       "eta-badge",
       eta.isOverdue ? "eta-overdue" : "",
@@ -394,6 +560,13 @@ class OrderTrackerCard extends HTMLElement {
           <div class="order-badges">
             <span class="status-pill" style="--pill-color: ${meta.color};">${escapeHtml(meta.label)}</span>
             <span class="${etaClasses}">${escapeHtml(eta.text)}</span>
+            ${
+              isConfirmed
+                ? `<span class="confirm-badge confirmed" aria-label="Receipt confirmed">✓ Confirmed</span>`
+                : isCourierDeliveredUnconfirmed
+                  ? `<span class="confirm-badge awaiting">Awaiting confirmation</span>`
+                  : ""
+            }
           </div>
         </div>
         <div class="order-actions">
@@ -406,12 +579,14 @@ class OrderTrackerCard extends HTMLElement {
               : ""
           }
           ${
-            isDelivered
-              ? `<button type="button" class="icon-action" data-action="archive" data-order-id="${escapeHtml(order.order_id)}" aria-label="Archive ${escapeHtml(order.retailer)} order" title="Archive">
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M3,3H21V7H3V3M4,8H20V21H4V8M9.5,11A0.5,0.5 0 0,0 9,11.5V13H15V11.5A0.5,0.5 0 0,0 14.5,11H9.5Z"/></svg>
+            isConfirmed
+              ? `<button type="button" class="action-btn archive-btn" data-action="archive" data-order-id="${escapeHtml(order.order_id)}" aria-label="Archive ${escapeHtml(order.retailer)} order" title="Archive confirmed order">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3,3H21V7H3V3M4,8H20V21H4V8M9.5,11A0.5,0.5 0 0,0 9,11.5V13H15V11.5A0.5,0.5 0 0,0 14.5,11H9.5Z"/></svg>
+                  <span>Archive</span>
                 </button>`
-              : `<button type="button" class="icon-action check-action" data-action="mark-delivered" data-order-id="${escapeHtml(order.order_id)}" aria-label="Mark ${escapeHtml(order.retailer)} order as delivered" title="Mark delivered">
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M21,7L9,19L3.5,13.5L4.91,12.09L9,16.17L19.59,5.59L21,7Z"/></svg>
+              : `<button type="button" class="action-btn received-btn" role="checkbox" aria-checked="false" data-action="confirm-received" data-order-id="${escapeHtml(order.order_id)}" aria-label="Confirm ${escapeHtml(order.retailer)} order received" title="Tick when you have received this order">
+                  <span class="checkbox-box" aria-hidden="true"></span>
+                  <span>Received</span>
                 </button>`
           }
         </div>
@@ -420,11 +595,13 @@ class OrderTrackerCard extends HTMLElement {
   }
 
   _render() {
+    const allOrders = this._getAllOrders();
     const activeOrders = this._getActiveOrders();
     const arrivingToday = this._getArrivingOrders();
     const deliveredOrders = this._getDeliveredOrders();
     const arrivingSoon = this._getArrivingSoonOrders();
     const filteredOrders = this._getFilteredOrders();
+    const companyOptions = this._getCompanyOptions();
 
     const activeState = this._getEntityState(this._config.entity);
     const lastError = activeState?.attributes?.last_error;
@@ -434,12 +611,18 @@ class OrderTrackerCard extends HTMLElement {
       ["dispatched", "in_transit", "out_for_delivery", "delayed"].includes(o.status)
     ).length;
     const orderedCount = activeOrders.filter((o) => o.status === "ordered").length;
+    const unconfirmedDeliveredCount = deliveredOrders.filter((o) => o.receipt_confirmed !== true).length;
 
+    const hasFilters = this._hasActiveFilters();
     const emptyMessages = {
+      all: "No orders to show right now.",
       active: "No active orders right now. You're all caught up.",
       arriving: "No parcels arriving in the next couple of days.",
       delivered: "No recently delivered orders to show.",
     };
+    const emptyText = hasFilters
+      ? "No orders match your current filters."
+      : emptyMessages[this._activeTab] || emptyMessages.active;
 
     const statusOptions = Object.entries(STATUS_META)
       .map(
@@ -447,6 +630,25 @@ class OrderTrackerCard extends HTMLElement {
           `<option value="${key}" ${this._formDraft.status === key ? "selected" : ""}>${escapeHtml(meta.label)}</option>`
       )
       .join("");
+
+    const filterStatusOptions = Object.entries(STATUS_META)
+      .map(
+        ([key, meta]) =>
+          `<option value="${key}" ${this._filterStatus === key ? "selected" : ""}>${escapeHtml(meta.label)}</option>`
+      )
+      .join("");
+
+    const companyOptionHtml = companyOptions
+      .map(
+        (company) =>
+          `<option value="${escapeHtml(company)}" ${this._filterCompany === company ? "selected" : ""}>${escapeHtml(company)}</option>`
+      )
+      .join("");
+
+    // Reset stale company filter if selected retailer disappeared
+    if (this._filterCompany !== "all" && !companyOptions.includes(this._filterCompany)) {
+      this._filterCompany = "all";
+    }
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -506,6 +708,10 @@ class OrderTrackerCard extends HTMLElement {
           background: color-mix(in srgb, var(--primary-color, #03a9f4) 15%, transparent);
           color: var(--primary-color, #03a9f4);
         }
+        .chip.awaiting {
+          background: color-mix(in srgb, var(--warning-color, #f57c00) 15%, transparent);
+          color: var(--warning-color, #f57c00);
+        }
         .header-actions {
           display: flex;
           align-items: center;
@@ -518,7 +724,7 @@ class OrderTrackerCard extends HTMLElement {
           background: transparent;
           color: var(--primary-text-color, #212121);
           border-radius: 8px;
-          transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+          transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
         }
         button:focus-visible,
         input:focus-visible,
@@ -588,9 +794,6 @@ class OrderTrackerCard extends HTMLElement {
           gap: 4px;
           min-width: 0;
         }
-        .field.full {
-          grid-column: 1 / -1;
-        }
         .field label {
           font-size: 0.72rem;
           font-weight: 600;
@@ -624,7 +827,7 @@ class OrderTrackerCard extends HTMLElement {
           display: flex;
           gap: 4px;
           border-bottom: 1px solid var(--divider-color, rgba(0, 0, 0, 0.12));
-          margin-bottom: 8px;
+          margin-bottom: 10px;
           overflow-x: auto;
         }
         .tab-btn {
@@ -643,6 +846,59 @@ class OrderTrackerCard extends HTMLElement {
         .tab-btn[aria-selected="true"] {
           color: var(--primary-color, #03a9f4);
           border-bottom-color: var(--primary-color, #03a9f4);
+        }
+        .controls-bar {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 8px;
+          align-items: end;
+          margin-bottom: 10px;
+          padding: 10px;
+          border-radius: 10px;
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.04));
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.08));
+        }
+        .control-group {
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+          min-width: 0;
+        }
+        .control-group label {
+          font-size: 0.68rem;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.03em;
+          color: var(--secondary-text-color, #616161);
+        }
+        .control-group select {
+          width: 100%;
+          box-sizing: border-box;
+          padding: 6px 8px;
+          border-radius: 7px;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.18));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          font-size: 0.8rem;
+          font-family: inherit;
+        }
+        .controls-footer {
+          grid-column: 1 / -1;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          font-size: 0.76rem;
+          color: var(--secondary-text-color, #616161);
+        }
+        .clear-link {
+          font-size: 0.76rem;
+          font-weight: 600;
+          color: var(--primary-color, #03a9f4);
+          padding: 2px 6px;
+        }
+        .clear-link:hover {
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 10%, transparent);
         }
         .order-list {
           list-style: none;
@@ -707,7 +963,7 @@ class OrderTrackerCard extends HTMLElement {
         .order-badges {
           display: flex;
           align-items: center;
-          gap: 8px;
+          gap: 6px;
           flex-wrap: wrap;
           margin-top: 2px;
         }
@@ -741,6 +997,23 @@ class OrderTrackerCard extends HTMLElement {
           background: color-mix(in srgb, var(--error-color, #d32f2f) 14%, transparent);
           font-weight: 700;
         }
+        .confirm-badge {
+          font-size: 0.7rem;
+          font-weight: 700;
+          padding: 2px 8px;
+          border-radius: 999px;
+          white-space: nowrap;
+        }
+        .confirm-badge.awaiting {
+          color: var(--warning-color, #f57c00);
+          background: color-mix(in srgb, var(--warning-color, #f57c00) 15%, transparent);
+          border: 1px solid color-mix(in srgb, var(--warning-color, #f57c00) 35%, transparent);
+        }
+        .confirm-badge.confirmed {
+          color: var(--success-color, #2e7d32);
+          background: color-mix(in srgb, var(--success-color, #2e7d32) 14%, transparent);
+          border: 1px solid color-mix(in srgb, var(--success-color, #2e7d32) 32%, transparent);
+        }
         .order-actions {
           display: flex;
           align-items: center;
@@ -750,42 +1023,56 @@ class OrderTrackerCard extends HTMLElement {
         .action-btn {
           display: inline-flex;
           align-items: center;
-          gap: 4px;
+          gap: 5px;
           padding: 6px 10px;
           font-size: 0.78rem;
           font-weight: 600;
           border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
-          color: var(--primary-color, #03a9f4);
+          color: var(--primary-text-color, #212121);
           background: var(--card-background-color, #ffffff);
           min-height: 34px;
+          white-space: nowrap;
         }
-        .action-btn:hover {
+        .track-btn {
+          color: var(--primary-color, #03a9f4);
+        }
+        .track-btn:hover {
           background: color-mix(in srgb, var(--primary-color, #03a9f4) 10%, transparent);
         }
-        .icon-action {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          width: 34px;
-          height: 34px;
-          border-radius: 50%;
-          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
-          color: var(--secondary-text-color, #616161);
-        }
-        .icon-action:hover {
-          background: var(--secondary-background-color, rgba(0, 0, 0, 0.08));
+        .received-btn {
           color: var(--primary-text-color, #212121);
         }
-        .icon-action.check-action:hover {
+        .received-btn:hover {
           color: var(--success-color, #2e7d32);
           border-color: var(--success-color, #2e7d32);
-          background: color-mix(in srgb, var(--success-color, #2e7d32) 12%, transparent);
+          background: color-mix(in srgb, var(--success-color, #2e7d32) 10%, transparent);
+        }
+        .checkbox-box {
+          display: inline-block;
+          width: 14px;
+          height: 14px;
+          border-radius: 3px;
+          border: 2px solid currentColor;
+          box-sizing: border-box;
+          flex-shrink: 0;
+        }
+        .archive-btn {
+          color: var(--secondary-text-color, #616161);
+        }
+        .archive-btn:hover {
+          color: var(--primary-text-color, #212121);
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.08));
         }
         .empty-state {
           text-align: center;
           padding: 28px 16px;
           color: var(--secondary-text-color, #616161);
           font-size: 0.9rem;
+        }
+        @media (max-width: 640px) {
+          .controls-bar {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
         }
         @media (max-width: 520px) {
           ha-card {
@@ -812,6 +1099,7 @@ class OrderTrackerCard extends HTMLElement {
           .order-actions {
             width: 100%;
             justify-content: flex-end;
+            flex-wrap: wrap;
           }
         }
       </style>
@@ -823,6 +1111,11 @@ class OrderTrackerCard extends HTMLElement {
               <span class="chip today">Today: ${arrivingToday.length}</span>
               <span class="chip">In Transit: ${inTransitCount}</span>
               <span class="chip">Ordered: ${orderedCount}</span>
+              ${
+                unconfirmedDeliveredCount > 0
+                  ? `<span class="chip awaiting">To Confirm: ${unconfirmedDeliveredCount}</span>`
+                  : ""
+              }
             </div>
           </div>
           <div class="header-actions">
@@ -880,6 +1173,9 @@ class OrderTrackerCard extends HTMLElement {
         }
 
         <div class="tabs" role="tablist" aria-label="Order filter tabs">
+          <button type="button" class="tab-btn" role="tab" data-tab="all" aria-selected="${this._activeTab === "all" ? "true" : "false"}">
+            All (${allOrders.length})
+          </button>
           <button type="button" class="tab-btn" role="tab" data-tab="active" aria-selected="${this._activeTab === "active" ? "true" : "false"}">
             Active (${activeOrders.length})
           </button>
@@ -891,10 +1187,56 @@ class OrderTrackerCard extends HTMLElement {
           </button>
         </div>
 
+        <div class="controls-bar" role="region" aria-label="Sort and filter orders">
+          <div class="control-group">
+            <label for="filter-status">Status</label>
+            <select id="filter-status">
+              <option value="all" ${this._filterStatus === "all" ? "selected" : ""}>All statuses</option>
+              ${filterStatusOptions}
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="filter-company">Company</label>
+            <select id="filter-company">
+              <option value="all" ${this._filterCompany === "all" ? "selected" : ""}>All companies</option>
+              ${companyOptionHtml}
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="filter-due">Due date</label>
+            <select id="filter-due">
+              <option value="all" ${this._filterDue === "all" ? "selected" : ""}>Any date</option>
+              <option value="overdue" ${this._filterDue === "overdue" ? "selected" : ""}>Overdue</option>
+              <option value="today" ${this._filterDue === "today" ? "selected" : ""}>Today</option>
+              <option value="next_3" ${this._filterDue === "next_3" ? "selected" : ""}>Next 3 days</option>
+              <option value="this_week" ${this._filterDue === "this_week" ? "selected" : ""}>This week</option>
+              <option value="tbc" ${this._filterDue === "tbc" ? "selected" : ""}>ETA TBC</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="sort-by">Sort by</label>
+            <select id="sort-by">
+              <option value="eta_asc" ${this._sortBy === "eta_asc" ? "selected" : ""}>Due date (soonest)</option>
+              <option value="eta_desc" ${this._sortBy === "eta_desc" ? "selected" : ""}>Due date (latest)</option>
+              <option value="company_asc" ${this._sortBy === "company_asc" ? "selected" : ""}>Company (A–Z)</option>
+              <option value="status" ${this._sortBy === "status" ? "selected" : ""}>Status (stage)</option>
+              <option value="updated_desc" ${this._sortBy === "updated_desc" ? "selected" : ""}>Recently updated</option>
+            </select>
+          </div>
+          ${
+            hasFilters
+              ? `<div class="controls-footer">
+                  <span>Showing ${filteredOrders.length} matching order${filteredOrders.length === 1 ? "" : "s"}</span>
+                  <button type="button" class="clear-link" data-action="clear-filters">Clear filters</button>
+                </div>`
+              : ""
+          }
+        </div>
+
         ${
           filteredOrders.length
             ? `<ul class="order-list">${filteredOrders.map((o) => this._renderOrderRow(o, today)).join("")}</ul>`
-            : `<div class="empty-state">${escapeHtml(emptyMessages[this._activeTab] || emptyMessages.active)}</div>`
+            : `<div class="empty-state">${escapeHtml(emptyText)}</div>`
         }
       </ha-card>
     `;
@@ -1009,7 +1351,7 @@ if (!window.customCards.some((card) => card.type === "order-tracker-card")) {
   window.customCards.push({
     type: "order-tracker-card",
     name: "Order Tracker Card",
-    description: "Displays active, arriving-today, overdue, and recently delivered UK shopping orders.",
+    description: "Displays UK shopping orders with sort/filter controls and receipt confirmation before archiving.",
     preview: true,
   });
 }

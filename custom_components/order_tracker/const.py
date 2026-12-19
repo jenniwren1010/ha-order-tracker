@@ -140,6 +140,7 @@ SERVICE_SCAN_NOW = "scan_now"
 SERVICE_ADD_ORDER = "add_order"
 SERVICE_UPDATE_ORDER = "update_order"
 SERVICE_MARK_DELIVERED = "mark_delivered"
+SERVICE_CONFIRM_RECEIVED = "confirm_received"
 SERVICE_ARCHIVE_ORDER = "archive_order"
 SERVICE_CLEAR_DELIVERED = "clear_delivered"
 

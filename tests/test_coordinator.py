@@ -99,8 +99,14 @@ def test_coordinator_manual_crud_and_events():
     )
     assert len(coordinator.data["active"]) == 1
 
-    delivered = run_async(coordinator.async_mark_delivered(order.order_id))
-    assert delivered is not None and delivered.status == STATUS_DELIVERED
+    # Cannot archive before confirming receipt
+    assert run_async(coordinator.async_archive_order(order.order_id)) is None
+    assert len(coordinator.data["active"]) == 1
+
+    # Confirming receipt marks delivered and enables archiving
+    confirmed = run_async(coordinator.async_confirm_received(order.order_id))
+    assert confirmed is not None and confirmed.status == STATUS_DELIVERED
+    assert confirmed.receipt_confirmed is True
     assert len(coordinator.data["active"]) == 0
     assert len(coordinator.data["delivered_recent"]) == 1
 
@@ -110,3 +116,25 @@ def test_coordinator_manual_crud_and_events():
 
     event_types = [e[0] for e in hass.bus.events]
     assert event_types == [EVENT_STATUS_CHANGED, EVENT_STATUS_CHANGED]
+
+
+def test_coordinator_confirm_received_archive_immediately():
+    hass = _FakeHass()
+    fake_imap = _FakeImapClient([])
+    coordinator = OrderTrackerCoordinator(hass, _make_entry(), imap_client=fake_imap)
+
+    order = run_async(
+        coordinator.async_add_order(
+            retailer="Argos",
+            items_summary="Kettle",
+            expected_delivery_date="2026-12-20",
+        )
+    )
+    archived = run_async(
+        coordinator.async_confirm_received(order.order_id, archive_immediately=True)
+    )
+    assert archived is not None
+    assert archived.receipt_confirmed is True
+    assert archived.archived is True
+    assert len(coordinator.data["active"]) == 0
+    assert len(coordinator.data["delivered_recent"]) == 0

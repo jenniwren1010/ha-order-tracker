@@ -288,17 +288,19 @@ class OrderStore:
         archive_after_days: int = DEFAULT_AUTO_ARCHIVE_DAYS,
         now: datetime | None = None,
     ) -> int:
-        """Archive delivered orders older than `archive_after_days` days."""
+        """Archive delivered orders ONLY if the user has confirmed receipt."""
         if archive_after_days < 0:
             return 0
         ref_now = now or datetime.now(timezone.utc)
         cutoff = ref_now - timedelta(days=archive_after_days)
         archived_count = 0
         for order in self.orders.values():
-            if order.archived or order.status != STATUS_DELIVERED:
+            if order.archived or order.status != STATUS_DELIVERED or not order.receipt_confirmed:
                 continue
-            delivered_dt = _parse_iso_dt(order.delivered_at or order.updated_at)
-            if delivered_dt is not None and delivered_dt <= cutoff:
+            confirmed_dt = _parse_iso_dt(
+                order.receipt_confirmed_at or order.delivered_at or order.updated_at
+            )
+            if confirmed_dt is not None and confirmed_dt <= cutoff:
                 order.archived = True
                 order.updated_at = ref_now.isoformat()
                 archived_count += 1
@@ -335,6 +337,8 @@ class OrderStore:
             created_at=now_iso,
             updated_at=now_iso,
             delivered_at=now_iso if clean_status == STATUS_DELIVERED else None,
+            receipt_confirmed=(clean_status == STATUS_DELIVERED),
+            receipt_confirmed_at=now_iso if clean_status == STATUS_DELIVERED else None,
             archived=False,
             source_email_ids=[],
             last_email_date=now_iso,
@@ -366,6 +370,8 @@ class OrderStore:
                 order.delivered_at = now_iso
             elif status != STATUS_DELIVERED:
                 order.delivered_at = None
+                order.receipt_confirmed = False
+                order.receipt_confirmed_at = None
         if items_summary is not None:
             order.items_summary = items_summary.strip() or order.items_summary
         if expected_delivery_date is not None:
@@ -380,25 +386,46 @@ class OrderStore:
         order.updated_at = now_iso
         return order, old_status
 
-    def mark_delivered(self, order_id: str) -> tuple[Order | None, str | None]:
-        """Mark an order as delivered."""
-        return self.update_order(order_id, status=STATUS_DELIVERED)
-
-    def archive_order(self, order_id: str) -> Order | None:
-        """Archive a single order by ID."""
+    def confirm_received(
+        self,
+        order_id: str,
+        *,
+        archive_immediately: bool = False,
+    ) -> tuple[Order | None, str | None]:
+        """Confirm that the user physically received an order (enables archiving)."""
         order = self.orders.get(order_id)
         if order is None:
+            return None, None
+        old_status = order.status
+        now_iso = utc_now_iso()
+        order.status = STATUS_DELIVERED
+        order.delivered_at = order.delivered_at or now_iso
+        order.receipt_confirmed = True
+        order.receipt_confirmed_at = now_iso
+        if archive_immediately:
+            order.archived = True
+        order.updated_at = now_iso
+        return order, old_status
+
+    def mark_delivered(self, order_id: str) -> tuple[Order | None, str | None]:
+        """Mark an order as delivered and confirm receipt."""
+        return self.confirm_received(order_id)
+
+    def archive_order(self, order_id: str) -> Order | None:
+        """Archive a single order by ID ONLY if receipt has been confirmed."""
+        order = self.orders.get(order_id)
+        if order is None or not order.receipt_confirmed:
             return None
         order.archived = True
         order.updated_at = utc_now_iso()
         return order
 
     def clear_delivered(self) -> int:
-        """Archive all delivered (non-archived) orders."""
+        """Archive all delivered orders where receipt has been confirmed."""
         now_iso = utc_now_iso()
         count = 0
         for order in self.orders.values():
-            if not order.archived and order.status == STATUS_DELIVERED:
+            if not order.archived and order.status == STATUS_DELIVERED and order.receipt_confirmed:
                 order.archived = True
                 order.updated_at = now_iso
                 count += 1

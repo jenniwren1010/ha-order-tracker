@@ -174,19 +174,34 @@ def test_auto_archive_and_sorting_and_arriving_today():
         expected_delivery_date="2026-12-19",
     )
 
-    old_delivered = store.add_manual_order(
+    # Courier-delivered email WITHOUT user confirmation must NEVER auto-archive or archive manually
+    unconfirmed_delivered, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="EvriShop",
+            items_summary="Unconfirmed Box",
+            order_number="EV-99",
+            status=STATUS_DELIVERED,
+            source_email_date=(now - timedelta(days=10)).isoformat(),
+        ),
+        email_id="ev-99",
+    )
+    assert unconfirmed_delivered.receipt_confirmed is False
+
+    old_confirmed = store.add_manual_order(
         retailer="OldDeliv",
         items_summary="Old Box",
         status=STATUS_DELIVERED,
     )
-    old_delivered.delivered_at = (now - timedelta(days=4)).isoformat()
+    old_confirmed.receipt_confirmed_at = (now - timedelta(days=4)).isoformat()
+    old_confirmed.delivered_at = (now - timedelta(days=4)).isoformat()
 
-    recent_delivered = store.add_manual_order(
+    recent_confirmed = store.add_manual_order(
         retailer="RecentDeliv",
         items_summary="New Box",
         status=STATUS_DELIVERED,
     )
-    recent_delivered.delivered_at = (now - timedelta(days=1)).isoformat()
+    recent_confirmed.receipt_confirmed_at = (now - timedelta(days=1)).isoformat()
+    recent_confirmed.delivered_at = (now - timedelta(days=1)).isoformat()
 
     active = store.get_active_orders()
     assert [o.retailer for o in active] == ["OverdueShop", "TodayShop", "NoDateShop"]
@@ -194,8 +209,46 @@ def test_auto_archive_and_sorting_and_arriving_today():
     arriving = store.get_arriving_today(today=date(2026, 12, 19))
     assert [o.order_id for o in arriving] == [today_order.order_id]
 
+    # Archiving unconfirmed order MUST be blocked
+    assert store.archive_order(unconfirmed_delivered.order_id) is None
+    assert unconfirmed_delivered.archived is False
+
+    # Auto-archive ONLY archives confirmed delivered orders past threshold
     archived_count = store.auto_archive_delivered(archive_after_days=3, now=now)
     assert archived_count == 1
-    assert old_delivered.archived is True
-    assert recent_delivered.archived is False
-    assert [o.order_id for o in store.get_delivered_recent()] == [recent_delivered.order_id]
+    assert old_confirmed.archived is True
+    assert recent_confirmed.archived is False
+    assert unconfirmed_delivered.archived is False
+
+    # clear_delivered ONLY archives confirmed delivered orders
+    cleared = store.clear_delivered()
+    assert cleared == 1
+    assert recent_confirmed.archived is True
+    assert unconfirmed_delivered.archived is False
+    assert [o.order_id for o in store.get_delivered_recent()] == [unconfirmed_delivered.order_id]
+
+    # Once user confirms receipt, archiving works
+    confirmed, old_status = store.confirm_received(unconfirmed_delivered.order_id)
+    assert confirmed is not None
+    assert old_status == STATUS_DELIVERED
+    assert confirmed.receipt_confirmed is True
+    assert store.archive_order(unconfirmed_delivered.order_id) is not None
+    assert unconfirmed_delivered.archived is True
+
+
+def test_confirm_received_archive_immediately():
+    store = OrderStore(_FakeHass())
+    order = store.add_manual_order(
+        retailer="Boots",
+        items_summary="Suncream",
+        status=STATUS_IN_TRANSIT,
+    )
+    assert store.archive_order(order.order_id) is None
+
+    updated, old_status = store.confirm_received(order.order_id, archive_immediately=True)
+    assert updated is not None
+    assert old_status == STATUS_IN_TRANSIT
+    assert updated.status == STATUS_DELIVERED
+    assert updated.receipt_confirmed is True
+    assert updated.receipt_confirmed_at is not None
+    assert updated.archived is True

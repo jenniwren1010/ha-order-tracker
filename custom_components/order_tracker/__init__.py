@@ -22,6 +22,7 @@ from .const import (
     SERVICE_ADD_ORDER,
     SERVICE_ARCHIVE_ORDER,
     SERVICE_CLEAR_DELIVERED,
+    SERVICE_CONFIRM_RECEIVED,
     SERVICE_MARK_DELIVERED,
     SERVICE_SCAN_NOW,
     SERVICE_UPDATE_ORDER,
@@ -60,6 +61,12 @@ UPDATE_ORDER_SCHEMA = vol.Schema(
 )
 
 ORDER_ID_SCHEMA = vol.Schema({vol.Required("order_id"): str})
+CONFIRM_RECEIVED_SCHEMA = vol.Schema(
+    {
+        vol.Required("order_id"): str,
+        vol.Optional("archive_immediately", default=False): bool,
+    }
+)
 
 
 async def _async_register_frontend(hass: HomeAssistant) -> None:
@@ -122,6 +129,17 @@ def _register_services(hass: HomeAssistant) -> None:
             if updated is not None:
                 return
 
+    async def handle_confirm_received(call: ServiceCall) -> None:
+        order_id = call.data["order_id"]
+        archive_immediately = bool(call.data.get("archive_immediately", False))
+        for coordinator in _get_coordinators(hass):
+            updated = await coordinator.async_confirm_received(
+                order_id,
+                archive_immediately=archive_immediately,
+            )
+            if updated is not None:
+                return
+
     async def handle_mark_delivered(call: ServiceCall) -> None:
         order_id = call.data["order_id"]
         for coordinator in _get_coordinators(hass):
@@ -143,6 +161,7 @@ def _register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_SCAN_NOW, handle_scan_now)
     hass.services.async_register(DOMAIN, SERVICE_ADD_ORDER, handle_add_order, schema=ADD_ORDER_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_UPDATE_ORDER, handle_update_order, schema=UPDATE_ORDER_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_CONFIRM_RECEIVED, handle_confirm_received, schema=CONFIRM_RECEIVED_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_MARK_DELIVERED, handle_mark_delivered, schema=ORDER_ID_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_ARCHIVE_ORDER, handle_archive_order, schema=ORDER_ID_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_DELIVERED, handle_clear_delivered)

@@ -87,9 +87,26 @@ update_order:
       selector:
         text:
 
+confirm_received:
+  name: Confirm received
+  description: Confirm that you physically received an order (required before it can be archived).
+  fields:
+    order_id:
+      name: Order ID
+      description: Unique ID of the order you received.
+      required: true
+      selector:
+        text:
+    archive_immediately:
+      name: Archive immediately
+      description: Archive the order right away after confirming receipt.
+      default: false
+      selector:
+        boolean:
+
 mark_delivered:
   name: Mark delivered
-  description: Mark an active order as delivered.
+  description: Mark an active order as delivered and confirm receipt.
   fields:
     order_id:
       name: Order ID
@@ -100,7 +117,7 @@ mark_delivered:
 
 archive_order:
   name: Archive order
-  description: Archive/hide a single order from the dashboard.
+  description: Archive/hide a single order from the dashboard (only allowed after receipt is confirmed).
   fields:
     order_id:
       name: Order ID
@@ -111,4 +128,4 @@ archive_order:
 
 clear_delivered:
   name: Clear delivered
-  description: Archive all currently delivered orders.
+  description: Archive all delivered orders where receipt has been confirmed.

@@ -307,6 +307,8 @@ class Order:
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     delivered_at: str | None = None
+    receipt_confirmed: bool = False
+    receipt_confirmed_at: str | None = None
     archived: bool = False
     source_email_ids: list[str] = field(default_factory=list)
     last_email_date: str | None = None
@@ -335,6 +337,8 @@ class Order:
             created_at=str(data.get("created_at") or utc_now_iso()),
             updated_at=str(data.get("updated_at") or utc_now_iso()),
             delivered_at=data.get("delivered_at") or None,
+            receipt_confirmed=bool(data.get("receipt_confirmed", False)),
+            receipt_confirmed_at=data.get("receipt_confirmed_at") or None,
             archived=bool(data.get("archived", False)),
             source_email_ids=list(data.get("source_email_ids") or []),
             last_email_date=data.get("last_email_date") or None,

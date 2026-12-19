@@ -8,7 +8,9 @@ A self-hosted, **read-only** Home Assistant 2026.x custom integration and zero-d
   1. **Schema.org JSON-LD / Microdata** (structured order emails).
   2. **UK retailer & courier rules** (built-in regexes, date parsing, DPD/courier time slots, auto tracking links).
   3. **Optional AI fallback** (**Google Gemini API** or **local Ollama**, disabled by default until you turn it on in Options).
-- Deduplicates and merges updates (*Ordered → Dispatched → In Transit → Out for Delivery → Delivered*) into one tidy entry per parcel, and auto-archives delivered parcels after 3 days.
+- Deduplicates and merges updates (*Ordered → Dispatched → In Transit → Out for Delivery → Delivered*) into one tidy entry per parcel.
+- **Sort & filter controls** right on the dashboard card (filter by **Status**, **Company**, and **Due Date**; sort by due date, company, status stage, or recently updated).
+- **Mandatory receipt confirmation:** courier "Delivered" emails never archive an order automatically — you tick **Received** first, and only confirmed orders can be archived (manually or via the auto-archive timer).
 
 ---
 
@@ -93,7 +95,7 @@ The AI helper starts **Off** (`none`) so built-in rules run immediately. To let 
 In the same **Configure** screen you can adjust:
 - **Scan interval** (minutes, default `30`)
 - **Email lookback window** (days, default `30`)
-- **Auto-archive delivered orders after** (days, default `3`)
+- **Auto-archive confirmed orders after** (days, default `3` — only applies **after** you tick **Received**)
 - **Ignored senders** (comma-separated domains or email addresses)
 - **Custom keyword rules** (one per line: `sender|subject|retailer|status`, e.g. `localbakery.co.uk|bread box|Local Bakery|dispatched`)
 
@@ -131,9 +133,10 @@ Go to **Settings → Dashboards → Resources → Add resource**:
 - `order_tracker.scan_now`
 - `order_tracker.add_order`
 - `order_tracker.update_order`
-- `order_tracker.mark_delivered`
-- `order_tracker.archive_order`
-- `order_tracker.clear_delivered`
+- `order_tracker.confirm_received` *(required before an order can be archived; accepts optional `archive_immediately: true`)*
+- `order_tracker.mark_delivered` *(marks delivered and confirms receipt)*
+- `order_tracker.archive_order` *(only archives orders where receipt is confirmed)*
+- `order_tracker.clear_delivered` *(only archives delivered orders where receipt is confirmed)*
 
 ### Example Phone Push Notification Automation
 Whenever an order changes status, Home Assistant fires the `order_tracker_status_changed` event:

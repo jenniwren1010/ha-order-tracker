@@ -242,10 +242,18 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(self.store.build_snapshot())
         return order
 
-    async def async_mark_delivered(self, order_id: str) -> Order | None:
-        """Mark an order as delivered."""
+    async def async_confirm_received(
+        self,
+        order_id: str,
+        *,
+        archive_immediately: bool = False,
+    ) -> Order | None:
+        """Confirm that the user received an order (required before archiving)."""
         await self.async_initialize()
-        order, old_status = self.store.mark_delivered(order_id)
+        order, old_status = self.store.confirm_received(
+            order_id,
+            archive_immediately=archive_immediately,
+        )
         if order is None:
             return None
         await self.store.async_save()
@@ -253,6 +261,10 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._fire_status_changed(order, old_status)
         self.async_set_updated_data(self.store.build_snapshot())
         return order
+
+    async def async_mark_delivered(self, order_id: str) -> Order | None:
+        """Mark an order as delivered and confirm receipt."""
+        return await self.async_confirm_received(order_id)
 
     async def async_archive_order(self, order_id: str) -> Order | None:
         """Archive a single order."""

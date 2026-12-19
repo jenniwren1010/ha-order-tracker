@@ -146,7 +146,7 @@
     <div class="log-panel">
       <h2>Mock Service Call Log</h2>
       <ul id="service-log">
-        <li>Ready — interact with tabs, + Add, Track, Mark Delivered, or Archive.</li>
+        <li>Ready — try sorting/filtering, + Add, Track, tick <strong>Received</strong>, and then <strong>Archive</strong>.</li>
       </ul>
     </div>
   </div>
@@ -175,6 +175,9 @@
         carrier: "DPD",
         tracking_number: "15501234567890",
         tracking_url: "https://track.dpd.co.uk/search?reference=15501234567890",
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 3600000).toISOString(),
         archived: false,
       },
       {
@@ -188,6 +191,9 @@
         carrier: "Royal Mail",
         tracking_number: "GB123456789GB",
         tracking_url: "https://www.royalmail.com/track-your-item#/tracking-results/GB123456789GB",
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 172800000).toISOString(),
         archived: false,
       },
       {
@@ -201,6 +207,9 @@
         carrier: "Amazon Logistics",
         tracking_number: "UK1234567890",
         tracking_url: null,
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 7200000).toISOString(),
         archived: false,
       },
       {
@@ -214,6 +223,9 @@
         carrier: "Yodel",
         tracking_number: "JD00022123456789",
         tracking_url: "https://www.yodel.co.uk/tracking/JD00022123456789",
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 28800000).toISOString(),
         archived: false,
       },
       {
@@ -227,6 +239,9 @@
         carrier: null,
         tracking_number: null,
         tracking_url: null,
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 43200000).toISOString(),
         archived: false,
       },
       {
@@ -240,10 +255,13 @@
         carrier: "Evri",
         tracking_number: "H001234567890123",
         tracking_url: "https://www.evri.com/track/parcel/H001234567890123",
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 14400000).toISOString(),
         archived: false,
       },
       {
-        order_id: "ord-evri-delivered",
+        order_id: "ord-evri-delivered-unconfirmed",
         retailer: "Argos",
         items_summary: "Philips Hue Smart Bulb Starter Kit",
         order_number: "ARG-33194",
@@ -254,6 +272,26 @@
         carrier: "Evri",
         tracking_number: "H009876543210987",
         tracking_url: "https://www.evri.com/track/parcel/H009876543210987",
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        updated_at: new Date(Date.now() - 86400000).toISOString(),
+        archived: false,
+      },
+      {
+        order_id: "ord-amazon-confirmed",
+        retailer: "Amazon UK",
+        items_summary: "USB-C Wall Charger 65W",
+        order_number: "204-1112223-9988776",
+        status: "delivered",
+        expected_delivery_date: isoOffset(-2),
+        delivered_at: new Date(Date.now() - 172800000).toISOString(),
+        delivery_window: null,
+        carrier: "Amazon Logistics",
+        tracking_number: "UK5544332211",
+        tracking_url: null,
+        receipt_confirmed: true,
+        receipt_confirmed_at: new Date(Date.now() - 3600000).toISOString(),
+        updated_at: new Date(Date.now() - 3600000).toISOString(),
         archived: false,
       },
     ];
@@ -320,6 +358,8 @@
         callService: async (domain, service, data) => {
           appendLog(`${domain}.${service}(${JSON.stringify(data || {})})`);
           if (service === "add_order") {
+            const nowIso = new Date().toISOString();
+            const isDeliv = (data.status || "ordered") === "delivered";
             orders.push({
               order_id: `ord-manual-${Date.now()}`,
               retailer: data.retailer,
@@ -327,25 +367,41 @@
               order_number: null,
               status: data.status || "ordered",
               expected_delivery_date: data.expected_delivery_date || null,
-              delivered_at: data.status === "delivered" ? new Date().toISOString() : null,
+              delivered_at: isDeliv ? nowIso : null,
+              receipt_confirmed: isDeliv,
+              receipt_confirmed_at: isDeliv ? nowIso : null,
+              updated_at: nowIso,
               delivery_window: null,
               carrier: data.carrier || null,
               tracking_number: null,
               tracking_url: data.tracking_url || null,
               archived: false,
             });
-          } else if (service === "mark_delivered") {
+          } else if (service === "confirm_received" || service === "mark_delivered") {
             const target = orders.find((o) => o.order_id === data.order_id);
             if (target) {
+              const nowIso = new Date().toISOString();
               target.status = "delivered";
-              target.delivered_at = new Date().toISOString();
+              target.delivered_at = target.delivered_at || nowIso;
+              target.receipt_confirmed = true;
+              target.receipt_confirmed_at = nowIso;
+              target.updated_at = nowIso;
+              if (data.archive_immediately) target.archived = true;
             }
           } else if (service === "archive_order") {
             const target = orders.find((o) => o.order_id === data.order_id);
-            if (target) target.archived = true;
+            if (target && target.receipt_confirmed === true) {
+              target.archived = true;
+              target.updated_at = new Date().toISOString();
+            } else {
+              appendLog("Blocked archive_order: receipt has not been confirmed yet.");
+            }
           } else if (service === "clear_delivered") {
             for (const o of orders) {
-              if (o.status === "delivered") o.archived = true;
+              if (o.status === "delivered" && o.receipt_confirmed === true) {
+                o.archived = true;
+                o.updated_at = new Date().toISOString();
+              }
             }
           }
           syncHass();
