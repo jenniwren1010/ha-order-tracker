@@ -8,6 +8,12 @@ scan_now:
       default: false
       selector:
         boolean:
+    enrich_missing_items:
+      name: Enrich missing items
+      description: Re-queue only non-archived orders still labelled "Order items" so Gemini can fill in real product names in gentle batches.
+      default: false
+      selector:
+        boolean:
 
 add_order:
   name: Add order

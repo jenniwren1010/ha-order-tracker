@@ -30,6 +30,8 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     EVENT_STATUS_CHANGED,
+    MAX_LLM_CALLS_PER_SCAN,
+    MAX_LLM_RETRIES,
     STATUS_ORDERED,
 )
 from .imap_client import ImapEmailClient, ImapError, build_client_from_config
@@ -136,9 +138,11 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         custom_rules = str(self.options.get(CONF_CUSTOM_RULES, DEFAULT_CUSTOM_RULES))
         self_email = str(self.entry.data.get(CONF_EMAIL, ""))
 
-        # Prioritize the 35 newest emails for LLM enrichment per scan to stay fast & quota-friendly
-        max_llm_calls = 35
-        llm_eligible_keys = {m.dedup_key for m in emails[-max_llm_calls:]} if len(emails) > max_llm_calls else {m.dedup_key for m in emails}
+        # Process newest-first for LLM call budget allocation while merging chronologically
+        llm_calls_used = 0
+        consecutive_transient = 0
+        circuit_open = False
+        newest_first_keys = {m.dedup_key for m in emails[-MAX_LLM_CALLS_PER_SCAN:]} if len(emails) > MAX_LLM_CALLS_PER_SCAN else {m.dedup_key for m in emails}
 
         status_events: list[tuple[Order, str | None]] = []
 
@@ -146,6 +150,14 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dedup_key = email_msg.dedup_key
             if self.store.is_processed(dedup_key):
                 continue
+
+            allow_llm = (
+                ai_mode != DEFAULT_AI_MODE
+                and not circuit_open
+                and llm_calls_used < MAX_LLM_CALLS_PER_SCAN
+                and dedup_key in newest_first_keys
+            )
+            meta: dict[str, Any] = {}
             try:
                 result = await parse_email(
                     email_msg,
@@ -156,14 +168,29 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ignored_senders=ignored_senders,
                     custom_rules=custom_rules,
                     self_email=self_email,
-                    allow_llm=(dedup_key in llm_eligible_keys),
+                    allow_llm=allow_llm,
+                    meta=meta,
                     session=session,
                     http_post=self._http_post,
                 )
             except Exception as err:
                 _LOGGER.warning("Failed parsing email '%s': %s", email_msg.subject, err)
+                self.store.clear_retry(dedup_key)
                 self.store.mark_processed(dedup_key)
                 continue
+
+            if meta.get("llm_called"):
+                llm_calls_used += 1
+                if meta.get("llm_transient_error"):
+                    consecutive_transient += 1
+                    if consecutive_transient >= 3:
+                        circuit_open = True
+                        _LOGGER.warning(
+                            "Pausing Gemini calls for remainder of scan after %d consecutive transient errors",
+                            consecutive_transient,
+                        )
+                else:
+                    consecutive_transient = 0
 
             if result is not None:
                 order, old_status, changed = self.store.upsert_from_parse_result(
@@ -173,7 +200,16 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if changed:
                     status_events.append((order, old_status))
 
-            self.store.mark_processed(dedup_key)
+            if meta.get("llm_deferred"):
+                if meta.get("llm_transient_error"):
+                    retries = self.store.record_retry(dedup_key)
+                    if retries >= MAX_LLM_RETRIES:
+                        self.store.clear_retry(dedup_key)
+                        self.store.mark_processed(dedup_key)
+                # Deferred solely due to per-scan cap or circuit breaker: keep queued without burning a retry
+            else:
+                self.store.clear_retry(dedup_key)
+                self.store.mark_processed(dedup_key)
 
         self.store.auto_archive_delivered(self._auto_archive_days)
         self.store.last_scan = utc_now_iso()
@@ -185,11 +221,18 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return self.store.build_snapshot()
 
-    async def async_scan_now(self, *, force_rescan: bool = False) -> None:
+    async def async_scan_now(
+        self,
+        *,
+        force_rescan: bool = False,
+        enrich_missing_items: bool = False,
+    ) -> None:
         """Trigger an immediate IMAP scan."""
         await self.async_initialize()
         if force_rescan:
             self.store.clear_processed_ids()
+        elif enrich_missing_items:
+            self.store.requeue_generic_item_emails()
         await self.async_refresh()
 
     async def async_add_order(

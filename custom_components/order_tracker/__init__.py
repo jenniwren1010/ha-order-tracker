@@ -65,6 +65,7 @@ UPDATE_ORDER_SCHEMA = vol.Schema(
 SCAN_NOW_SCHEMA = vol.Schema(
     {
         vol.Optional("force_rescan", default=False): bool,
+        vol.Optional("enrich_missing_items", default=False): bool,
     }
 )
 
@@ -109,8 +110,12 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def handle_scan_now(call: ServiceCall) -> None:
         force_rescan = bool(call.data.get("force_rescan", False))
+        enrich_missing_items = bool(call.data.get("enrich_missing_items", False))
         for coordinator in _get_coordinators(hass):
-            await coordinator.async_scan_now(force_rescan=force_rescan)
+            await coordinator.async_scan_now(
+                force_rescan=force_rescan,
+                enrich_missing_items=enrich_missing_items,
+            )
 
     async def handle_add_order(call: ServiceCall) -> None:
         coordinators = _get_coordinators(hass)

@@ -149,11 +149,41 @@ def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> Email
     )
 
 
+class LlmTransientError(Exception):
+    """Raised when an LLM request fails due to a transient error (timeout, 429, 5xx)."""
+
+
 HttpPostFn = Callable[[str, dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
 HttpGetFn = Callable[[str], Awaitable[dict[str, Any]]]
 
 _DISCOVERED_GEMINI_MODEL: str | None = None
 _EXCLUDED_MODEL_TOKENS = ("embedding", "tts", "image", "audio", "live", "imagen", "veo", "whisper")
+
+
+def _is_transient_error(err: Exception) -> bool:
+    if isinstance(err, TimeoutError):
+        return True
+    status = getattr(err, "status", None)
+    if isinstance(status, int) and (status == 429 or 500 <= status <= 599):
+        return True
+    msg = str(err).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "timeout",
+            "timed out",
+            "503",
+            "502",
+            "504",
+            "500",
+            "429",
+            "service unavailable",
+            "rate limit",
+            "too many requests",
+            "connection reset",
+            "temporarily unavailable",
+        )
+    )
 
 
 async def _default_post(
@@ -165,7 +195,7 @@ async def _default_post(
     """Perform an async JSON POST using the provided aiohttp session."""
     import aiohttp
 
-    timeout = aiohttp.ClientTimeout(total=30)
+    timeout = aiohttp.ClientTimeout(total=35)
     if session is not None:
         async with session.post(url, json=json_payload, headers=headers, timeout=timeout) as resp:
             resp.raise_for_status()
@@ -265,6 +295,7 @@ async def extract_with_llm(
     endpoint: str = "",
     model: str = "",
     api_key: str = "",
+    raise_on_transient: bool = False,
     session: Any | None = None,
     http_post: HttpPostFn | None = None,
     http_get: HttpGetFn | None = None,
@@ -340,6 +371,8 @@ async def extract_with_llm(
             return None
     except Exception as err:
         _LOGGER.warning("LLM extraction failed (%s): %s", ai_mode, err)
+        if raise_on_transient and _is_transient_error(err):
+            raise LlmTransientError(str(err)) from err
         return None
 
     parsed_json = _extract_json_object(raw_text)

@@ -166,3 +166,139 @@ def test_coordinator_bulk_confirm_and_force_rescan():
     assert count == 1
     assert len(coordinator.data["active"]) == 0
     assert len(coordinator.data["delivered_recent"]) == 0
+
+
+def test_coordinator_retries_transient_llm_error_then_succeeds():
+    from custom_components.order_tracker.const import AI_MODE_GEMINI, MAX_LLM_RETRIES
+    from custom_components.order_tracker.parser import RawEmailMessage
+
+    class _Http503(Exception):
+        status = 503
+
+    attempts = {"count": 0}
+
+    async def flaky_gemini(_url, _payload, _headers):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise _Http503("503 Service Unavailable")
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"is_order": true, "retailer": "SampleShop", '
+                                    '"items_summary": "Wool Scarf", '
+                                    '"order_number": "SMP-100", '
+                                    '"status": "ordered", '
+                                    '"expected_delivery_date": "2026-12-24", '
+                                    '"confidence": 0.92}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    msg = RawEmailMessage(
+        uid="10",
+        message_id="<flaky-1@example.com>",
+        sender="orders@sampleshop.example.co.uk",
+        subject="Order SMP-100 confirmed",
+        date="2026-12-19T09:00:00+00:00",
+        text_body="Thanks for your order SMP-100.",
+        html_body="",
+    )
+    hass = _FakeHass()
+    entry = _make_entry(options={"ai_mode": AI_MODE_GEMINI, "ai_api_key": "fake-key"})
+    coordinator = OrderTrackerCoordinator(
+        hass, entry, imap_client=_FakeImapClient([msg]), http_post=flaky_gemini
+    )
+
+    # First scan hits 503: order saved with generic items, email stays queued for retry
+    d1 = run_async(coordinator._async_update_data())
+    assert len(d1["active"]) == 1
+    assert d1["active"][0]["items_summary"] == "Order items"
+    assert not coordinator.store.is_processed(msg.dedup_key)
+    assert coordinator.store.retry_counts.get(msg.dedup_key) == 1
+
+    # Second scan succeeds: enriches item summary and marks processed
+    d2 = run_async(coordinator._async_update_data())
+    assert d2["active"][0]["items_summary"] == "Wool Scarf"
+    assert coordinator.store.is_processed(msg.dedup_key)
+    assert msg.dedup_key not in coordinator.store.retry_counts
+
+    # Permanent 503 stops retrying after MAX_LLM_RETRIES
+    msg2 = RawEmailMessage(
+        uid="11",
+        message_id="<flaky-2@example.com>",
+        sender="orders@sampleshop.example.co.uk",
+        subject="Order SMP-200 confirmed",
+        date="2026-12-19T10:00:00+00:00",
+        text_body="Thanks for your order SMP-200.",
+        html_body="",
+    )
+
+    async def always_503(_url, _payload, _headers):
+        raise _Http503("503 Service Unavailable")
+
+    c2 = OrderTrackerCoordinator(
+        hass, entry, imap_client=_FakeImapClient([msg2]), http_post=always_503
+    )
+    for _ in range(MAX_LLM_RETRIES):
+        run_async(c2._async_update_data())
+    assert c2.store.is_processed(msg2.dedup_key)
+
+
+def test_coordinator_per_scan_cap_defers_remaining_emails():
+    from custom_components.order_tracker.const import AI_MODE_GEMINI, MAX_LLM_CALLS_PER_SCAN
+    from custom_components.order_tracker.parser import RawEmailMessage
+
+    msgs = [
+        RawEmailMessage(
+            uid=str(i),
+            message_id=f"<batch-{i}@example.com>",
+            sender="orders@batchshop.example.co.uk",
+            subject=f"Order B-{i} confirmed",
+            date=f"2026-12-{1 + (i % 19):02d}T10:00:00+00:00",
+            text_body=f"Thanks for your order B-{i}.",
+            html_body="",
+        )
+        for i in range(MAX_LLM_CALLS_PER_SCAN + 2)
+    ]
+
+    async def ok_gemini(_url, _payload, _headers):
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"is_order": true, "retailer": "BatchShop", '
+                                    '"items_summary": "Sample Item", '
+                                    '"status": "ordered", "confidence": 0.9}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    hass = _FakeHass()
+    entry = _make_entry(options={"ai_mode": AI_MODE_GEMINI, "ai_api_key": "fake-key"})
+    coordinator = OrderTrackerCoordinator(
+        hass, entry, imap_client=_FakeImapClient(msgs), http_post=ok_gemini
+    )
+
+    # First scan processes newest MAX_LLM_CALLS_PER_SCAN and leaves 2 queued
+    run_async(coordinator._async_update_data())
+    assert len(coordinator.store.processed_ids) == MAX_LLM_CALLS_PER_SCAN
+    assert len(coordinator.store.retry_counts) == 0
+
+    # Second scan catches up the remaining 2 cleanly
+    run_async(coordinator._async_update_data())
+    assert len(coordinator.store.processed_ids) == MAX_LLM_CALLS_PER_SCAN + 2

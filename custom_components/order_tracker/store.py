@@ -105,6 +105,7 @@ class OrderStore:
         self.orders: dict[str, Order] = {}
         self.processed_ids: list[str] = []
         self._processed_set: set[str] = set()
+        self.retry_counts: dict[str, int] = {}
         self.last_scan: str | None = None
         self.last_error: str | None = None
 
@@ -120,6 +121,12 @@ class OrderStore:
                 self.orders[order.order_id] = order
         self.processed_ids = [str(i) for i in data.get("processed_ids", []) if i][-MAX_PROCESSED_IDS:]
         self._processed_set = set(self.processed_ids)
+        raw_retries = data.get("retry_counts")
+        self.retry_counts = (
+            {str(k): int(v) for k, v in raw_retries.items()}
+            if isinstance(raw_retries, dict)
+            else {}
+        )
         self.last_scan = data.get("last_scan")
         self.last_error = data.get("last_error")
 
@@ -128,6 +135,7 @@ class OrderStore:
         payload = {
             "orders": [order.to_dict() for order in self.orders.values()],
             "processed_ids": self.processed_ids[-MAX_PROCESSED_IDS:],
+            "retry_counts": self.retry_counts,
             "last_scan": self.last_scan,
             "last_error": self.last_error,
         }
@@ -151,6 +159,34 @@ class OrderStore:
         """Clear processed email IDs so the next scan re-parses emails cleanly."""
         self.processed_ids.clear()
         self._processed_set.clear()
+        self.retry_counts.clear()
+
+    def record_retry(self, dedup_key: str) -> int:
+        """Increment and return the retry count for a transiently failed email."""
+        count = self.retry_counts.get(dedup_key, 0) + 1
+        self.retry_counts[dedup_key] = count
+        return count
+
+    def clear_retry(self, dedup_key: str) -> None:
+        """Remove retry tracking for an email that succeeded or was permanently skipped."""
+        self.retry_counts.pop(dedup_key, None)
+
+    def requeue_generic_item_emails(self) -> int:
+        """Re-queue source emails of non-archived orders that still say 'Order items'."""
+        requeued: set[str] = set()
+        for order in self.orders.values():
+            if order.archived or not _is_generic_items(order.items_summary):
+                continue
+            for eid in order.source_email_ids:
+                if eid:
+                    requeued.add(eid)
+        if not requeued:
+            return 0
+        self.processed_ids = [pid for pid in self.processed_ids if pid not in requeued]
+        self._processed_set.difference_update(requeued)
+        for eid in requeued:
+            self.retry_counts.pop(eid, None)
+        return len(requeued)
 
     def _find_matching_order(self, result: EmailParseResult) -> Order | None:
         """Find an existing order using the 3-step matching cascade."""

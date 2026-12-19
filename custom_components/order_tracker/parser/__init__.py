@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..const import AI_MODE_NONE
-from .llm_extractor import HttpGetFn, HttpPostFn, extract_with_llm
+from .llm_extractor import HttpGetFn, HttpPostFn, LlmTransientError, extract_with_llm
 from .models import (
     CustomRule,
     EmailParseResult,
@@ -66,11 +66,18 @@ async def parse_email(
     custom_rules: str | list[CustomRule] | None = None,
     self_email: str = "",
     allow_llm: bool = True,
+    meta: dict[str, Any] | None = None,
     session: Any | None = None,
     http_post: HttpPostFn | None = None,
     http_get: HttpGetFn | None = None,
 ) -> EmailParseResult | None:
     """Run the 3-tier extraction pipeline on a RawEmailMessage."""
+    if meta is not None:
+        meta.setdefault("llm_needed", False)
+        meta.setdefault("llm_called", False)
+        meta.setdefault("llm_deferred", False)
+        meta.setdefault("llm_transient_error", False)
+
     # Ignored sender check
     sender_low = (email_msg.sender or "").lower()
     for pattern in parse_ignored_senders(ignored_senders):
@@ -97,17 +104,34 @@ async def parse_email(
             return None
 
     # Tier 3: Optional AI fallback when configured and confidence/fields are insufficient
-    if allow_llm and ai_mode and ai_mode != AI_MODE_NONE and _needs_llm_fallback(best):
-        tier3 = await extract_with_llm(
-            email_msg,
-            ai_mode=ai_mode,
-            endpoint=ai_endpoint,
-            model=ai_model,
-            api_key=ai_api_key,
-            session=session,
-            http_post=http_post,
-            http_get=http_get,
-        )
+    if ai_mode and ai_mode != AI_MODE_NONE and _needs_llm_fallback(best):
+        if meta is not None:
+            meta["llm_needed"] = True
+        if not allow_llm:
+            if meta is not None:
+                meta["llm_deferred"] = True
+            return best
+
+        if meta is not None:
+            meta["llm_called"] = True
+        try:
+            tier3 = await extract_with_llm(
+                email_msg,
+                ai_mode=ai_mode,
+                endpoint=ai_endpoint,
+                model=ai_model,
+                api_key=ai_api_key,
+                raise_on_transient=True,
+                session=session,
+                http_post=http_post,
+                http_get=http_get,
+            )
+        except LlmTransientError:
+            if meta is not None:
+                meta["llm_deferred"] = True
+                meta["llm_transient_error"] = True
+            return best
+
         if tier3 is not None:
             if best is None or tier3.confidence >= best.confidence:
                 best = _merge_enrichment(tier3, best)

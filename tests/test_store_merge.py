@@ -280,3 +280,27 @@ def test_bulk_confirm_and_archive_and_force_rescan_preserves_archived():
     assert merged.order_id == o2.order_id
     assert merged.archived is True
     assert changed is False
+
+
+def test_requeue_generic_item_emails_only_touches_non_archived_generic():
+    store = OrderStore(_FakeHass())
+    generic_active = store.add_manual_order(retailer="ShopOne", items_summary="Order items", status=STATUS_ORDERED)
+    generic_active.source_email_ids = ["eid-generic-active"]
+    store.mark_processed("eid-generic-active")
+    store.record_retry("eid-generic-active")
+
+    named_active = store.add_manual_order(retailer="ShopTwo", items_summary="Toaster", status=STATUS_ORDERED)
+    named_active.source_email_ids = ["eid-named-active"]
+    store.mark_processed("eid-named-active")
+
+    generic_archived = store.add_manual_order(retailer="ShopThree", items_summary="Order items", status=STATUS_DELIVERED)
+    generic_archived.source_email_ids = ["eid-generic-archived"]
+    generic_archived.archived = True
+    store.mark_processed("eid-generic-archived")
+
+    count = store.requeue_generic_item_emails()
+    assert count == 1
+    assert not store.is_processed("eid-generic-active")
+    assert "eid-generic-active" not in store.retry_counts
+    assert store.is_processed("eid-named-active")
+    assert store.is_processed("eid-generic-archived")

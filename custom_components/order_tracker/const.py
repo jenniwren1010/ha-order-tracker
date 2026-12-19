@@ -4,12 +4,14 @@ from __future__ import annotations
 
 DOMAIN = "order_tracker"
 NAME = "Order Tracker"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Home Assistant storage
 STORAGE_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}.orders"
 MAX_PROCESSED_IDS = 5000
+MAX_LLM_CALLS_PER_SCAN = 15
+MAX_LLM_RETRIES = 3
 
 # Events
 EVENT_STATUS_CHANGED = f"{DOMAIN}_status_changed"
