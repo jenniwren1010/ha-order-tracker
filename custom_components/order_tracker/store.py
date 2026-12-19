@@ -155,6 +155,104 @@ class OrderStore:
             removed = self.processed_ids.pop(0)
             self._processed_set.discard(removed)
 
+    def deduplicate_orders(self) -> int:
+        """Merge duplicate orders sharing an email_id, order_number+retailer, or tracking_number."""
+        if len(self.orders) < 2:
+            return 0
+
+        def _merge_pair(target: Order, dup: Order) -> None:
+            # Prefer non-generic item summaries
+            if _is_generic_items(target.items_summary) and not _is_generic_items(dup.items_summary):
+                target.items_summary = dup.items_summary
+            if (not target.retailer or target.retailer == "Unknown Retailer") and dup.retailer:
+                target.retailer = dup.retailer
+            if not target.order_number and dup.order_number:
+                target.order_number = dup.order_number
+            if not target.carrier and dup.carrier:
+                target.carrier = dup.carrier
+            if not target.tracking_number and dup.tracking_number:
+                target.tracking_number = dup.tracking_number
+            if not target.tracking_url and dup.tracking_url:
+                target.tracking_url = dup.tracking_url
+            elif not target.tracking_url and target.carrier and target.tracking_number:
+                target.tracking_url = build_tracking_url(target.carrier, target.tracking_number)
+            if not target.expected_delivery_date and dup.expected_delivery_date:
+                target.expected_delivery_date = dup.expected_delivery_date
+            if not target.delivery_window and dup.delivery_window:
+                target.delivery_window = dup.delivery_window
+
+            # Status progression (never downgrade)
+            dup_dt = _parse_iso_dt(dup.last_email_date or dup.updated_at)
+            tgt_dt = _parse_iso_dt(target.last_email_date or target.updated_at)
+            dup_newer = tgt_dt is None or (dup_dt is not None and dup_dt >= tgt_dt)
+            target.status = resolve_status_transition(
+                target.status,
+                dup.status,
+                incoming_is_newer=dup_newer,
+            )
+            if not target.delivered_at and dup.delivered_at:
+                target.delivered_at = dup.delivered_at
+            if dup.receipt_confirmed:
+                target.receipt_confirmed = True
+                if not target.receipt_confirmed_at and dup.receipt_confirmed_at:
+                    target.receipt_confirmed_at = dup.receipt_confirmed_at
+            if dup.archived:
+                target.archived = True
+
+            for eid in dup.source_email_ids:
+                if eid and eid not in target.source_email_ids:
+                    target.source_email_ids.append(eid)
+
+            if dup_dt is not None and (tgt_dt is None or dup_dt > tgt_dt):
+                target.last_email_date = dup.last_email_date
+            if dup.updated_at and (not target.updated_at or dup.updated_at > target.updated_at):
+                target.updated_at = dup.updated_at
+            if dup.created_at and (not target.created_at or dup.created_at < target.created_at):
+                target.created_at = dup.created_at
+
+        # Process oldest-created first so original order_ids are kept stable
+        ordered = sorted(self.orders.values(), key=lambda o: o.created_at or "")
+        by_email: dict[str, Order] = {}
+        by_order_no: dict[tuple[str, str], Order] = {}
+        by_tracking: dict[str, Order] = {}
+        removed_ids: list[str] = []
+
+        for order in ordered:
+            canonical: Order | None = None
+            for eid in order.source_email_ids:
+                if eid in by_email:
+                    canonical = by_email[eid]
+                    break
+            norm_no = normalize_order_number(order.order_number)
+            norm_ret = normalize_retailer(order.retailer)
+            if canonical is None and norm_no:
+                canonical = by_order_no.get((norm_ret, norm_no))
+            norm_trk = normalize_tracking_number(order.tracking_number)
+            if canonical is None and norm_trk:
+                canonical = by_tracking.get(norm_trk)
+
+            if canonical is not None and canonical.order_id != order.order_id:
+                _merge_pair(canonical, order)
+                removed_ids.append(order.order_id)
+                target = canonical
+            else:
+                target = order
+
+            for eid in target.source_email_ids:
+                if eid:
+                    by_email[eid] = target
+            t_no = normalize_order_number(target.order_number)
+            t_ret = normalize_retailer(target.retailer)
+            if t_no:
+                by_order_no[(t_ret, t_no)] = target
+            t_trk = normalize_tracking_number(target.tracking_number)
+            if t_trk:
+                by_tracking[t_trk] = target
+
+        for oid in removed_ids:
+            self.orders.pop(oid, None)
+        return len(removed_ids)
+
     def clear_processed_ids(self) -> None:
         """Clear processed email IDs so the next scan re-parses emails cleanly."""
         self.processed_ids.clear()
@@ -188,13 +286,23 @@ class OrderStore:
             self.retry_counts.pop(eid, None)
         return len(requeued)
 
-    def _find_matching_order(self, result: EmailParseResult) -> Order | None:
-        """Find an existing order using the 3-step matching cascade."""
+    def _find_matching_order(
+        self,
+        result: EmailParseResult,
+        email_id: str | None = None,
+    ) -> Order | None:
+        """Find an existing order using the 4-step matching cascade."""
         norm_retailer = normalize_retailer(result.retailer)
         norm_order_no = normalize_order_number(result.order_number)
         norm_tracking = normalize_tracking_number(result.tracking_number)
 
-        # 1. Strongest match: normalized order_number + normalized retailer
+        # 0. Exact source email match (prevents duplicates on re-scan / retry)
+        if email_id:
+            for order in self.orders.values():
+                if email_id in order.source_email_ids:
+                    return order
+
+        # 1. Strongest content match: normalized order_number + normalized retailer
         if norm_order_no:
             for order in self.orders.values():
                 if (
@@ -248,7 +356,7 @@ class OrderStore:
         email_iso = coerce_iso_datetime(result.source_email_date)
         incoming_dt = _parse_iso_dt(email_iso) or datetime.now(timezone.utc)
 
-        existing = self._find_matching_order(result)
+        existing = self._find_matching_order(result, email_id=email_id)
         if existing is None:
             new_order = Order(
                 order_id=str(uuid.uuid4()),

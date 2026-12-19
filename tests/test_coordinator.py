@@ -302,3 +302,43 @@ def test_coordinator_per_scan_cap_defers_remaining_emails():
     # Second scan catches up the remaining 2 cleanly
     run_async(coordinator._async_update_data())
     assert len(coordinator.store.processed_ids) == MAX_LLM_CALLS_PER_SCAN + 2
+
+
+def test_coordinator_429_opens_circuit_without_burning_retries():
+    from custom_components.order_tracker.const import AI_MODE_GEMINI
+    from custom_components.order_tracker.parser import RawEmailMessage
+
+    class _Http429(Exception):
+        status = 429
+
+    calls = {"count": 0}
+
+    async def rate_limited_gemini(_url, _payload, _headers):
+        calls["count"] += 1
+        raise _Http429("429 Too Many Requests")
+
+    msgs = [
+        RawEmailMessage(
+            uid=str(i),
+            message_id=f"<rl-{i}@example.com>",
+            sender="orders@rlshop.example.co.uk",
+            subject=f"Order RL-{i} confirmed",
+            date=f"2026-12-1{i}T10:00:00+00:00",
+            text_body=f"Thanks for your order RL-{i}.",
+            html_body="",
+        )
+        for i in range(4)
+    ]
+
+    hass = _FakeHass()
+    entry = _make_entry(options={"ai_mode": AI_MODE_GEMINI, "ai_api_key": "fake-key"})
+    coordinator = OrderTrackerCoordinator(
+        hass, entry, imap_client=_FakeImapClient(msgs), http_post=rate_limited_gemini
+    )
+
+    run_async(coordinator._async_update_data())
+    # Must stop immediately after the very first 429
+    assert calls["count"] == 1
+    # Must NOT burn retry counters or permanently mark processed
+    assert len(coordinator.store.retry_counts) == 0
+    assert len(coordinator.store.processed_ids) == 0

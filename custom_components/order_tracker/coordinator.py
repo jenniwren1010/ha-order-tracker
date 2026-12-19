@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
 from typing import Any
@@ -75,6 +76,10 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._initialized:
             return
         await self.store.async_load()
+        dedup_removed = self.store.deduplicate_orders()
+        if dedup_removed > 0:
+            _LOGGER.info("Order Tracker merged %d duplicate order(s) on startup", dedup_removed)
+            await self.store.async_save()
         self.store.auto_archive_delivered(self._auto_archive_days)
         self._initialized = True
         self.data = self.store.build_snapshot()
@@ -181,7 +186,12 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             if meta.get("llm_called"):
                 llm_calls_used += 1
-                if meta.get("llm_transient_error"):
+                if meta.get("llm_rate_limited"):
+                    circuit_open = True
+                    _LOGGER.warning(
+                        "Gemini rate limit (429) reached; pausing AI calls for remainder of scan"
+                    )
+                elif meta.get("llm_transient_error"):
                     consecutive_transient += 1
                     if consecutive_transient >= 3:
                         circuit_open = True
@@ -191,6 +201,8 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                 else:
                     consecutive_transient = 0
+                if session is not None and not circuit_open and llm_calls_used < MAX_LLM_CALLS_PER_SCAN:
+                    await asyncio.sleep(1.5)
 
             if result is not None:
                 order, old_status, changed = self.store.upsert_from_parse_result(
@@ -201,12 +213,12 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     status_events.append((order, old_status))
 
             if meta.get("llm_deferred"):
-                if meta.get("llm_transient_error"):
+                # Rate-limit (429) and cap/circuit deferrals stay queued without burning a retry
+                if meta.get("llm_transient_error") and not meta.get("llm_rate_limited"):
                     retries = self.store.record_retry(dedup_key)
                     if retries >= MAX_LLM_RETRIES:
                         self.store.clear_retry(dedup_key)
                         self.store.mark_processed(dedup_key)
-                # Deferred solely due to per-scan cap or circuit breaker: keep queued without burning a retry
             else:
                 self.store.clear_retry(dedup_key)
                 self.store.mark_processed(dedup_key)

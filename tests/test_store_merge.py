@@ -304,3 +304,80 @@ def test_requeue_generic_item_emails_only_touches_non_archived_generic():
     assert "eid-generic-active" not in store.retry_counts
     assert store.is_processed("eid-named-active")
     assert store.is_processed("eid-generic-archived")
+
+
+def test_rescan_matches_by_source_email_id_and_never_duplicates():
+    store = OrderStore(_FakeHass())
+    first = EmailParseResult(
+        retailer="SampleShop",
+        items_summary="Order items",
+        order_number=None,
+        status=STATUS_ORDERED,
+        source_email_date="2026-10-01T10:00:00+00:00",
+    )
+    o1, _, _ = store.upsert_from_parse_result(first, email_id="msg-shared-1")
+    assert len(store.orders) == 1
+
+    # Re-scan far outside 14 days with no order number / tracking number, enriched item name
+    rescanned = EmailParseResult(
+        retailer="SampleShop",
+        items_summary="Canvas Tote Bag",
+        order_number=None,
+        status=STATUS_ORDERED,
+        source_email_date="2026-10-01T10:00:00+00:00",
+    )
+    o2, _, _ = store.upsert_from_parse_result(rescanned, email_id="msg-shared-1")
+    assert o2.order_id == o1.order_id
+    assert len(store.orders) == 1
+    assert o2.items_summary == "Canvas Tote Bag"
+
+
+def test_deduplicate_orders_merges_email_order_and_tracking_duplicates():
+    store = OrderStore(_FakeHass())
+    a1 = store.add_manual_order(retailer="DemoStore", items_summary="Order items", status=STATUS_ORDERED)
+    a1.source_email_ids = ["same-email-1"]
+    a1.created_at = "2026-10-01T09:00:00+00:00"
+    a2 = store.add_manual_order(retailer="DemoStore", items_summary="Ceramic Bowl", status=STATUS_DISPATCHED)
+    a2.source_email_ids = ["same-email-1"]
+    a2.receipt_confirmed = True
+    a2.created_at = "2026-10-02T09:00:00+00:00"
+
+    b1 = store.add_manual_order(
+        retailer="ParcelShop", items_summary="Jacket", status=STATUS_ORDERED, order_number="PS-99"
+    )
+    b1.created_at = "2026-11-01T09:00:00+00:00"
+    b2 = store.add_manual_order(
+        retailer="ParcelShop",
+        items_summary="Order items",
+        status=STATUS_IN_TRANSIT,
+        order_number="PS-99",
+        tracking_number="TRK-998877",
+    )
+    b2.created_at = "2026-11-02T09:00:00+00:00"
+
+    c1 = store.add_manual_order(
+        retailer="CourierOnly", items_summary="Order items", status=STATUS_OUT_FOR_DELIVERY, tracking_number="ZZ112233"
+    )
+    c1.created_at = "2026-12-01T09:00:00+00:00"
+    c2 = store.add_manual_order(
+        retailer="CourierOnly", items_summary="Book", status=STATUS_DELIVERED, tracking_number="ZZ112233"
+    )
+    c2.created_at = "2026-12-02T09:00:00+00:00"
+
+    removed = store.deduplicate_orders()
+    assert removed == 3
+    assert len(store.orders) == 3
+
+    demo = store.orders[a1.order_id]
+    assert demo.items_summary == "Ceramic Bowl"
+    assert demo.status == STATUS_DISPATCHED
+    assert demo.receipt_confirmed is True
+
+    ps = store.orders[b1.order_id]
+    assert ps.items_summary == "Jacket"
+    assert ps.status == STATUS_IN_TRANSIT
+    assert ps.tracking_number == "TRK-998877"
+
+    co = store.orders[c1.order_id]
+    assert co.items_summary == "Book"
+    assert co.status == STATUS_DELIVERED

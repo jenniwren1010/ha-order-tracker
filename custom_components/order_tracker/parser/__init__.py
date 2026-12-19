@@ -126,10 +126,11 @@ async def parse_email(
                 http_post=http_post,
                 http_get=http_get,
             )
-        except LlmTransientError:
+        except LlmTransientError as err:
             if meta is not None:
                 meta["llm_deferred"] = True
                 meta["llm_transient_error"] = True
+                meta["llm_rate_limited"] = err.is_rate_limit
             return best
 
         if tier3 is not None:

@@ -152,6 +152,18 @@ def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> Email
 class LlmTransientError(Exception):
     """Raised when an LLM request fails due to a transient error (timeout, 429, 5xx)."""
 
+    def __init__(self, message: str, *, is_rate_limit: bool = False) -> None:
+        super().__init__(message)
+        self.is_rate_limit = is_rate_limit
+
+
+def _is_rate_limit_error(err: Exception) -> bool:
+    status = getattr(err, "status", None)
+    if status == 429:
+        return True
+    msg = str(err).lower()
+    return any(tok in msg for tok in ("429", "rate limit", "too many requests"))
+
 
 HttpPostFn = Callable[[str, dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
 HttpGetFn = Callable[[str], Awaitable[dict[str, Any]]]
@@ -372,7 +384,7 @@ async def extract_with_llm(
     except Exception as err:
         _LOGGER.warning("LLM extraction failed (%s): %s", ai_mode, err)
         if raise_on_transient and _is_transient_error(err):
-            raise LlmTransientError(str(err)) from err
+            raise LlmTransientError(str(err), is_rate_limit=_is_rate_limit_error(err)) from err
         return None
 
     parsed_json = _extract_json_object(raw_text)
