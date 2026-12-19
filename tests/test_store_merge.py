@@ -252,3 +252,31 @@ def test_confirm_received_archive_immediately():
     assert updated.receipt_confirmed is True
     assert updated.receipt_confirmed_at is not None
     assert updated.archived is True
+
+
+def test_bulk_confirm_and_archive_and_force_rescan_preserves_archived():
+    store = OrderStore(_FakeHass())
+    o1 = store.add_manual_order(retailer="ShopA", items_summary="Order items", status=STATUS_DELIVERED)
+    o1.receipt_confirmed = False
+    o2 = store.add_manual_order(retailer="ShopB", items_summary="Lamp", status=STATUS_ORDERED)
+
+    results = store.confirm_and_archive_bulk([o1.order_id, o2.order_id, "missing-id"])
+    assert len(results) == 2
+    assert o1.archived is True and o1.receipt_confirmed is True
+    assert o2.archived is True and o2.receipt_confirmed is True
+
+    # Force rescan must never un-archive archived orders
+    store.clear_processed_ids()
+    rescan_res = EmailParseResult(
+        retailer="ShopB",
+        items_summary="Lamp Deluxe",
+        status=STATUS_IN_TRANSIT,
+        source_email_date="2026-12-19T12:00:00+00:00",
+    )
+    # Manually match via tracking number
+    o2.tracking_number = "TRK-12345"
+    rescan_res.tracking_number = "TRK-12345"
+    merged, _, changed = store.upsert_from_parse_result(rescan_res, email_id="m-rescan")
+    assert merged.order_id == o2.order_id
+    assert merged.archived is True
+    assert changed is False

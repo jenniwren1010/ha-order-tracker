@@ -22,11 +22,13 @@ from .const import (
     SERVICE_ADD_ORDER,
     SERVICE_ARCHIVE_ORDER,
     SERVICE_CLEAR_DELIVERED,
+    SERVICE_CONFIRM_AND_ARCHIVE_BULK,
     SERVICE_CONFIRM_RECEIVED,
     SERVICE_MARK_DELIVERED,
     SERVICE_SCAN_NOW,
     SERVICE_UPDATE_ORDER,
     STATUS_ORDERED,
+    VERSION,
 )
 from .coordinator import OrderTrackerCoordinator
 
@@ -60,11 +62,22 @@ UPDATE_ORDER_SCHEMA = vol.Schema(
     }
 )
 
+SCAN_NOW_SCHEMA = vol.Schema(
+    {
+        vol.Optional("force_rescan", default=False): bool,
+    }
+)
+
 ORDER_ID_SCHEMA = vol.Schema({vol.Required("order_id"): str})
 CONFIRM_RECEIVED_SCHEMA = vol.Schema(
     {
         vol.Required("order_id"): str,
         vol.Optional("archive_immediately", default=False): bool,
+    }
+)
+CONFIRM_BULK_SCHEMA = vol.Schema(
+    {
+        vol.Required("order_ids"): [str],
     }
 )
 
@@ -80,7 +93,7 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(CARD_URL, str(card_path), cache_headers=False)]
     )
-    add_extra_js_url(hass, CARD_URL)
+    add_extra_js_url(hass, f"{CARD_URL}?v={VERSION}")
     hass.data[_STATIC_REGISTERED_KEY] = True
 
 
@@ -94,9 +107,10 @@ def _register_services(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, SERVICE_SCAN_NOW):
         return
 
-    async def handle_scan_now(_call: ServiceCall) -> None:
+    async def handle_scan_now(call: ServiceCall) -> None:
+        force_rescan = bool(call.data.get("force_rescan", False))
         for coordinator in _get_coordinators(hass):
-            await coordinator.async_scan_now()
+            await coordinator.async_scan_now(force_rescan=force_rescan)
 
     async def handle_add_order(call: ServiceCall) -> None:
         coordinators = _get_coordinators(hass)
@@ -140,6 +154,13 @@ def _register_services(hass: HomeAssistant) -> None:
             if updated is not None:
                 return
 
+    async def handle_confirm_and_archive_bulk(call: ServiceCall) -> None:
+        order_ids = list(call.data.get("order_ids") or [])
+        if not order_ids:
+            return
+        for coordinator in _get_coordinators(hass):
+            await coordinator.async_confirm_and_archive_bulk(order_ids)
+
     async def handle_mark_delivered(call: ServiceCall) -> None:
         order_id = call.data["order_id"]
         for coordinator in _get_coordinators(hass):
@@ -158,10 +179,11 @@ def _register_services(hass: HomeAssistant) -> None:
         for coordinator in _get_coordinators(hass):
             await coordinator.async_clear_delivered()
 
-    hass.services.async_register(DOMAIN, SERVICE_SCAN_NOW, handle_scan_now)
+    hass.services.async_register(DOMAIN, SERVICE_SCAN_NOW, handle_scan_now, schema=SCAN_NOW_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_ADD_ORDER, handle_add_order, schema=ADD_ORDER_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_UPDATE_ORDER, handle_update_order, schema=UPDATE_ORDER_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CONFIRM_RECEIVED, handle_confirm_received, schema=CONFIRM_RECEIVED_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_CONFIRM_AND_ARCHIVE_BULK, handle_confirm_and_archive_bulk, schema=CONFIRM_BULK_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_MARK_DELIVERED, handle_mark_delivered, schema=ORDER_ID_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_ARCHIVE_ORDER, handle_archive_order, schema=ORDER_ID_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_DELIVERED, handle_clear_delivered)

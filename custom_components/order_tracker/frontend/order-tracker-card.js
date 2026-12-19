@@ -116,6 +116,7 @@ class OrderTrackerCard extends HTMLElement {
     this._sortBy = "eta_asc";
     this._showAddForm = false;
     this._isRefreshing = false;
+    this._confirmingBulk = false;
     this._formDraft = {
       retailer: "",
       items_summary: "",
@@ -341,6 +342,7 @@ class OrderTrackerCard extends HTMLElement {
       fc: this._filterCompany,
       fd: this._filterDue,
       sb: this._sortBy,
+      cb: this._confirmingBulk,
       f: this._showAddForm,
       c: this._config,
     });
@@ -494,6 +496,38 @@ class OrderTrackerCard extends HTMLElement {
         this._filterStatus = "all";
         this._filterCompany = "all";
         this._filterDue = "all";
+        this._confirmingBulk = false;
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const bulkStartBtn = root.querySelector('[data-action="bulk-start"]');
+    if (bulkStartBtn) {
+      bulkStartBtn.addEventListener("click", () => {
+        this._confirmingBulk = true;
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const bulkCancelBtn = root.querySelector('[data-action="bulk-cancel"]');
+    if (bulkCancelBtn) {
+      bulkCancelBtn.addEventListener("click", () => {
+        this._confirmingBulk = false;
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const bulkConfirmBtn = root.querySelector('[data-action="bulk-confirm"]');
+    if (bulkConfirmBtn) {
+      bulkConfirmBtn.addEventListener("click", async () => {
+        const ids = this._getFilteredOrders().map((o) => o.order_id).filter(Boolean);
+        this._confirmingBulk = false;
+        if (ids.length) {
+          await this._callService("confirm_and_archive_bulk", { order_ids: ids });
+        }
         this._lastRenderSignature = "";
         this._render();
       });
@@ -712,6 +746,10 @@ class OrderTrackerCard extends HTMLElement {
           background: color-mix(in srgb, var(--warning-color, #f57c00) 15%, transparent);
           color: var(--warning-color, #f57c00);
         }
+        .chip.overdue {
+          background: color-mix(in srgb, var(--error-color, #d32f2f) 15%, transparent);
+          color: var(--error-color, #d32f2f);
+        }
         .header-actions {
           display: flex;
           align-items: center;
@@ -887,9 +925,33 @@ class OrderTrackerCard extends HTMLElement {
           display: flex;
           align-items: center;
           justify-content: space-between;
+          flex-wrap: wrap;
           gap: 8px;
           font-size: 0.76rem;
           color: var(--secondary-text-color, #616161);
+        }
+        .footer-right {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .bulk-btn {
+          font-size: 0.74rem;
+          font-weight: 600;
+          padding: 4px 8px;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+        }
+        .bulk-btn:hover {
+          border-color: var(--success-color, #2e7d32);
+          color: var(--success-color, #2e7d32);
+        }
+        .bulk-btn.confirm-danger {
+          background: var(--success-color, #2e7d32);
+          border-color: var(--success-color, #2e7d32);
+          color: #ffffff;
         }
         .clear-link {
           font-size: 0.76rem;
@@ -1224,10 +1286,20 @@ class OrderTrackerCard extends HTMLElement {
             </select>
           </div>
           ${
-            hasFilters
+            hasFilters || filteredOrders.length > 0
               ? `<div class="controls-footer">
-                  <span>Showing ${filteredOrders.length} matching order${filteredOrders.length === 1 ? "" : "s"}</span>
-                  <button type="button" class="clear-link" data-action="clear-filters">Clear filters</button>
+                  <span>Showing ${filteredOrders.length} order${filteredOrders.length === 1 ? "" : "s"}</span>
+                  <div class="footer-right">
+                    ${hasFilters ? `<button type="button" class="clear-link" data-action="clear-filters">Clear filters</button>` : ""}
+                    ${
+                      filteredOrders.length > 0
+                        ? this._confirmingBulk
+                          ? `<button type="button" class="bulk-btn" data-action="bulk-cancel">Cancel</button>
+                             <button type="button" class="bulk-btn confirm-danger" data-action="bulk-confirm">Confirm: Archive ${filteredOrders.length} order${filteredOrders.length === 1 ? "" : "s"}?</button>`
+                          : `<button type="button" class="bulk-btn" data-action="bulk-start" title="Mark all currently shown orders as received and archive them">Confirm &amp; Archive all (${filteredOrders.length})</button>`
+                        : ""
+                    }
+                  </div>
                 </div>`
               : ""
           }
@@ -1339,11 +1411,717 @@ class OrderTrackerCardEditor extends HTMLElement {
   }
 }
 
+class OrderTrackerSummaryCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._config = {
+      title: "Orders",
+      entity: "sensor.order_tracker_active",
+      delivered_entity: "sensor.order_tracker_delivered_recent",
+      arriving_entity: "sensor.order_tracker_arriving_today",
+      max_items: 3,
+      navigation_path: "",
+    };
+    this._modalCard = null;
+    this._dialogEl = null;
+    this._isOpen = false;
+    this._lastRenderSignature = "";
+  }
+
+  static getConfigElement() {
+    return document.createElement("order-tracker-summary-card-editor");
+  }
+
+  static getStubConfig() {
+    return {
+      title: "Orders",
+      entity: "sensor.order_tracker_active",
+      max_items: 3,
+    };
+  }
+
+  setConfig(config) {
+    if (!config) {
+      throw new Error("Invalid configuration");
+    }
+    const maxItems = Number(config.max_items);
+    this._config = {
+      title: config.title || "Orders",
+      entity: config.entity || "sensor.order_tracker_active",
+      delivered_entity: config.delivered_entity || "sensor.order_tracker_delivered_recent",
+      arriving_entity: config.arriving_entity || "sensor.order_tracker_arriving_today",
+      max_items: Number.isFinite(maxItems) && maxItems >= 1 ? Math.min(10, Math.round(maxItems)) : 3,
+      navigation_path: typeof config.navigation_path === "string" ? config.navigation_path.trim() : "",
+    };
+    if (this._modalCard) {
+      this._modalCard.setConfig({
+        title: this._config.title,
+        entity: this._config.entity,
+        delivered_entity: this._config.delivered_entity,
+        arriving_entity: this._config.arriving_entity,
+        compact: false,
+      });
+    }
+    this._lastRenderSignature = "";
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this._modalCard) {
+      this._modalCard.hass = hass;
+    }
+    const signature = this._computeSignature();
+    if (signature !== this._lastRenderSignature) {
+      this._lastRenderSignature = signature;
+      this._render();
+    }
+  }
+
+  get hass() {
+    return this._hass;
+  }
+
+  getCardSize() {
+    return 3;
+  }
+
+  _getEntityState(entityId) {
+    if (!this._hass || !this._hass.states) return null;
+    return this._hass.states[entityId] || null;
+  }
+
+  _getActiveOrders() {
+    const st = this._getEntityState(this._config.entity);
+    const list = st?.attributes?.orders;
+    return Array.isArray(list) ? list : [];
+  }
+
+  _getDeliveredOrders() {
+    const st = this._getEntityState(this._config.delivered_entity);
+    const list = st?.attributes?.orders;
+    return Array.isArray(list) ? list : [];
+  }
+
+  _getArrivingTodayCount() {
+    const st = this._getEntityState(this._config.arriving_entity);
+    if (Array.isArray(st?.attributes?.orders)) {
+      return st.attributes.orders.length;
+    }
+    const today = getTodayLocal();
+    return this._getActiveOrders().filter((order) => {
+      if (order.status === "cancelled") return false;
+      if (order.status === "out_for_delivery") return true;
+      return getDaysDiff(order, today) === 0;
+    }).length;
+  }
+
+  _getNextExpectedOrders() {
+    const today = getTodayLocal();
+    const candidates = this._getActiveOrders().filter(
+      (order) => order && !order.archived && order.status !== "delivered" && order.status !== "cancelled"
+    );
+
+    const upcoming = [];
+    const tbc = [];
+    const overdue = [];
+
+    for (const order of candidates) {
+      const diff = getDaysDiff(order, today);
+      if (diff !== null && diff >= 0) {
+        upcoming.push({ order, diff });
+      } else if (diff === null && order.status === "out_for_delivery") {
+        upcoming.push({ order, diff: 0 });
+      } else if (diff === null) {
+        tbc.push(order);
+      } else {
+        overdue.push({ order, diff });
+      }
+    }
+
+    upcoming.sort(
+      (a, b) => a.diff - b.diff || (a.order.retailer || "").localeCompare(b.order.retailer || "")
+    );
+    tbc.sort((a, b) => (a.retailer || "").localeCompare(b.retailer || ""));
+    // Most recent overdue first if we ever need fallback items
+    overdue.sort(
+      (a, b) => b.diff - a.diff || (a.order.retailer || "").localeCompare(b.order.retailer || "")
+    );
+
+    const prioritized = [
+      ...upcoming.map((x) => x.order),
+      ...tbc,
+      ...overdue.map((x) => x.order),
+    ];
+    return prioritized.slice(0, this._config.max_items);
+  }
+
+  _getOverdueCount() {
+    const today = getTodayLocal();
+    return this._getActiveOrders().filter((order) => {
+      if (!order || order.archived || order.status === "delivered" || order.status === "cancelled") {
+        return false;
+      }
+      const diff = getDaysDiff(order, today);
+      return diff !== null && diff < 0;
+    }).length;
+  }
+
+  _computeSignature() {
+    const activeSt = this._getEntityState(this._config.entity);
+    const delivSt = this._getEntityState(this._config.delivered_entity);
+    const arrSt = this._getEntityState(this._config.arriving_entity);
+    return JSON.stringify({
+      a: activeSt?.attributes || null,
+      d: delivSt?.attributes || null,
+      r: arrSt?.attributes || null,
+      c: this._config,
+    });
+  }
+
+  _openFullView() {
+    if (this._config.navigation_path) {
+      window.history.pushState(null, "", this._config.navigation_path);
+      window.dispatchEvent(new CustomEvent("location-changed", { composed: true }));
+      return;
+    }
+
+    const dialog = this.shadowRoot.querySelector("dialog.ot-modal");
+    const mount = this.shadowRoot.querySelector(".ot-modal-body");
+    if (!dialog || !mount) return;
+
+    if (!this._modalCard) {
+      this._modalCard = document.createElement("order-tracker-card");
+      this._modalCard.setConfig({
+        title: this._config.title,
+        entity: this._config.entity,
+        delivered_entity: this._config.delivered_entity,
+        arriving_entity: this._config.arriving_entity,
+        compact: false,
+      });
+    }
+    if (this._hass) {
+      this._modalCard.hass = this._hass;
+    }
+    if (this._modalCard.parentElement !== mount) {
+      mount.innerHTML = "";
+      mount.appendChild(this._modalCard);
+    }
+
+    if (!dialog.open) {
+      this._isOpen = true;
+      dialog.showModal();
+    }
+  }
+
+  _closeFullView() {
+    const dialog = this.shadowRoot.querySelector("dialog.ot-modal");
+    this._isOpen = false;
+    if (dialog && dialog.open) {
+      dialog.close();
+    }
+  }
+
+  _render() {
+    // Keep any currently open modal live across state refreshes without tearing it down
+    if (this._isOpen && this._dialogEl && this._dialogEl.open) {
+      this._updateSummaryContent();
+      return;
+    }
+
+    const existingModalCard = this._modalCard;
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display: block;
+          font-family: var(--paper-font-body1_-_font-family, Roboto, system-ui, -apple-system, sans-serif);
+          color: var(--primary-text-color, #212121);
+        }
+        ha-card.summary-card {
+          display: block;
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          border-radius: var(--ha-card-border-radius, 12px);
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.12));
+          box-shadow: var(--ha-card-box-shadow, 0 2px 6px rgba(0, 0, 0, 0.06));
+          padding: 14px 16px;
+          box-sizing: border-box;
+          cursor: pointer;
+          transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+        ha-card.summary-card:hover {
+          border-color: var(--primary-color, #03a9f4);
+        }
+        ha-card.summary-card:focus-visible {
+          outline: 2px solid var(--primary-color, #03a9f4);
+          outline-offset: 2px;
+        }
+        .sum-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          margin-bottom: 10px;
+        }
+        .sum-title {
+          margin: 0;
+          font-size: 1.05rem;
+          font-weight: 600;
+          color: var(--primary-text-color, #212121);
+        }
+        .sum-chips {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .chip {
+          font-size: 0.7rem;
+          font-weight: 600;
+          padding: 2px 8px;
+          border-radius: 999px;
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.06));
+          color: var(--secondary-text-color, #616161);
+          white-space: nowrap;
+        }
+        .chip.today {
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 15%, transparent);
+          color: var(--primary-color, #03a9f4);
+        }
+        .chip.awaiting {
+          background: color-mix(in srgb, var(--warning-color, #f57c00) 15%, transparent);
+          color: var(--warning-color, #f57c00);
+        }
+        .chip.overdue {
+          background: color-mix(in srgb, var(--error-color, #d32f2f) 15%, transparent);
+          color: var(--error-color, #d32f2f);
+        }
+        .sum-list {
+          list-style: none;
+          margin: 0;
+          padding: 0;
+        }
+        .sum-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 8px 0;
+          border-bottom: 1px solid var(--divider-color, rgba(0, 0, 0, 0.08));
+        }
+        .sum-row:last-child {
+          border-bottom: none;
+        }
+        .sum-row-main {
+          flex: 1 1 auto;
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+        .sum-line {
+          display: flex;
+          align-items: baseline;
+          gap: 6px;
+          min-width: 0;
+        }
+        .retailer {
+          font-weight: 700;
+          font-size: 0.88rem;
+          color: var(--primary-text-color, #212121);
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .items {
+          font-size: 0.84rem;
+          color: var(--secondary-text-color, #616161);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          min-width: 0;
+        }
+        .sum-meta {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .status-pill {
+          display: inline-flex;
+          align-items: center;
+          font-size: 0.68rem;
+          font-weight: 700;
+          padding: 1px 7px;
+          border-radius: 999px;
+          color: var(--pill-color);
+          background: color-mix(in srgb, var(--pill-color) 14%, transparent);
+          border: 1px solid color-mix(in srgb, var(--pill-color) 32%, transparent);
+          white-space: nowrap;
+        }
+        .slot-text {
+          font-size: 0.72rem;
+          color: var(--secondary-text-color, #616161);
+          white-space: nowrap;
+        }
+        .eta-badge {
+          font-size: 0.74rem;
+          font-weight: 600;
+          padding: 3px 8px;
+          border-radius: 6px;
+          color: var(--secondary-text-color, #616161);
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.06));
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .eta-badge.eta-today {
+          color: var(--primary-color, #03a9f4);
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent);
+        }
+        .eta-badge.eta-overdue {
+          color: var(--error-color, #d32f2f);
+          background: color-mix(in srgb, var(--error-color, #d32f2f) 14%, transparent);
+          font-weight: 700;
+        }
+        .sum-empty {
+          padding: 14px 0;
+          font-size: 0.86rem;
+          color: var(--secondary-text-color, #616161);
+          text-align: center;
+        }
+        .sum-footer {
+          display: flex;
+          justify-content: flex-end;
+          margin-top: 8px;
+          padding-top: 8px;
+          border-top: 1px solid var(--divider-color, rgba(0, 0, 0, 0.08));
+        }
+        .open-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          font-family: inherit;
+          font-size: 0.8rem;
+          font-weight: 600;
+          color: var(--primary-color, #03a9f4);
+          background: transparent;
+          border: none;
+          padding: 4px 6px;
+          border-radius: 6px;
+          cursor: pointer;
+        }
+        .open-btn:hover {
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 10%, transparent);
+        }
+        .open-btn:focus-visible,
+        .close-btn:focus-visible {
+          outline: 2px solid var(--primary-color, #03a9f4);
+          outline-offset: 2px;
+        }
+        dialog.ot-modal {
+          width: min(860px, calc(100vw - 24px));
+          max-height: calc(100vh - 32px);
+          padding: 0;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
+          border-radius: 14px;
+          background: var(--primary-background-color, var(--card-background-color, #ffffff));
+          color: var(--primary-text-color, #212121);
+          box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+          overflow: hidden;
+        }
+        dialog.ot-modal::backdrop {
+          background: rgba(0, 0, 0, 0.55);
+          backdrop-filter: blur(2px);
+        }
+        dialog.ot-modal[open] {
+          display: flex;
+          flex-direction: column;
+        }
+        .ot-modal-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 12px 16px;
+          background: var(--card-background-color, #ffffff);
+          border-bottom: 1px solid var(--divider-color, rgba(0, 0, 0, 0.12));
+        }
+        .ot-modal-title {
+          margin: 0;
+          font-size: 1rem;
+          font-weight: 700;
+          color: var(--primary-text-color, #212121);
+        }
+        .close-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 34px;
+          height: 34px;
+          border-radius: 50%;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          font-size: 1rem;
+          cursor: pointer;
+        }
+        .close-btn:hover {
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.08));
+        }
+        .ot-modal-body {
+          padding: 12px;
+          overflow-y: auto;
+          flex: 1 1 auto;
+        }
+        @media (max-width: 480px) {
+          ha-card.summary-card {
+            padding: 12px;
+          }
+          dialog.ot-modal {
+            width: calc(100vw - 12px);
+            max-height: calc(100vh - 16px);
+          }
+          .ot-modal-body {
+            padding: 8px;
+          }
+        }
+      </style>
+      <ha-card class="summary-card" role="button" tabindex="0" aria-label="Open full ${escapeHtml(this._config.title)} tracker">
+        <div class="sum-content"></div>
+        <div class="sum-footer">
+          <button type="button" class="open-btn" data-action="open-modal">
+            Open full Order Tracker →
+          </button>
+        </div>
+      </ha-card>
+      <dialog class="ot-modal" aria-label="${escapeHtml(this._config.title)} full tracker">
+        <div class="ot-modal-header">
+          <h3 class="ot-modal-title">${escapeHtml(this._config.title)}</h3>
+          <button type="button" class="close-btn" data-action="close-modal" aria-label="Close Order Tracker">✕</button>
+        </div>
+        <div class="ot-modal-body"></div>
+      </dialog>
+    `;
+
+    this._dialogEl = this.shadowRoot.querySelector("dialog.ot-modal");
+    if (existingModalCard) {
+      this._modalCard = existingModalCard;
+    }
+
+    this._updateSummaryContent();
+    this._bindSummaryEvents();
+  }
+
+  _updateSummaryContent() {
+    const container = this.shadowRoot.querySelector(".sum-content");
+    if (!container) return;
+
+    const today = getTodayLocal();
+    const nextOrders = this._getNextExpectedOrders();
+    const activeCount = this._getActiveOrders().length;
+    const todayCount = this._getArrivingTodayCount();
+    const overdueCount = this._getOverdueCount();
+    const unconfirmedCount = this._getDeliveredOrders().filter((o) => o.receipt_confirmed !== true).length;
+
+    const rowsHtml = nextOrders
+      .map((order) => {
+        const meta = STATUS_META[order.status] || STATUS_META.ordered;
+        const eta = formatEta(order, today);
+        const etaClasses = [
+          "eta-badge",
+          eta.isOverdue ? "eta-overdue" : "",
+          eta.isToday ? "eta-today" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        return `
+          <li class="sum-row">
+            <div class="sum-row-main">
+              <div class="sum-line">
+                <span class="retailer">${escapeHtml(order.retailer)}</span>
+                <span class="items" title="${escapeHtml(order.items_summary)}">${escapeHtml(order.items_summary)}</span>
+              </div>
+              <div class="sum-meta">
+                <span class="status-pill" style="--pill-color: ${meta.color};">${escapeHtml(meta.label)}</span>
+                ${order.delivery_window ? `<span class="slot-text">${escapeHtml(order.delivery_window)}</span>` : ""}
+              </div>
+            </div>
+            <span class="${etaClasses}">${escapeHtml(eta.text)}</span>
+          </li>
+        `;
+      })
+      .join("");
+
+    const emptyText = unconfirmedCount > 0
+      ? `No active parcels expected. ${unconfirmedCount} delivered order${unconfirmedCount === 1 ? "" : "s"} awaiting your confirmation.`
+      : "No upcoming deliveries right now.";
+
+    container.innerHTML = `
+      <div class="sum-header">
+        <h2 class="sum-title">${escapeHtml(this._config.title)}</h2>
+        <div class="sum-chips">
+          <span class="chip today">Today: ${todayCount}</span>
+          ${overdueCount > 0 ? `<span class="chip overdue">Overdue: ${overdueCount}</span>` : ""}
+          <span class="chip">Active: ${activeCount}</span>
+          ${unconfirmedCount > 0 ? `<span class="chip awaiting">To Confirm: ${unconfirmedCount}</span>` : ""}
+        </div>
+      </div>
+      ${
+        nextOrders.length
+          ? `<ul class="sum-list">${rowsHtml}</ul>`
+          : `<div class="sum-empty">${escapeHtml(emptyText)}</div>`
+      }
+    `;
+  }
+
+  _bindSummaryEvents() {
+    const card = this.shadowRoot.querySelector("ha-card.summary-card");
+    if (card) {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest('[data-action="open-modal"]')) {
+          e.stopPropagation();
+        }
+        this._openFullView();
+      });
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this._openFullView();
+        }
+      });
+    }
+
+    const closeBtn = this.shadowRoot.querySelector('[data-action="close-modal"]');
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => this._closeFullView());
+    }
+
+    const dialog = this._dialogEl;
+    if (dialog) {
+      dialog.addEventListener("click", (e) => {
+        if (e.target === dialog) {
+          this._closeFullView();
+        }
+      });
+      dialog.addEventListener("close", () => {
+        this._isOpen = false;
+      });
+    }
+  }
+}
+
+class OrderTrackerSummaryCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {};
+    this._hass = null;
+  }
+
+  setConfig(config) {
+    this._config = { ...(config || {}) };
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+  }
+
+  _emitChange() {
+    this.dispatchEvent(
+      new CustomEvent("config-changed", {
+        detail: { config: this._config },
+        bubbles: true,
+        composed: true,
+      })
+    );
+  }
+
+  _render() {
+    const title = this._config.title ?? "Orders";
+    const entity = this._config.entity ?? "sensor.order_tracker_active";
+    const maxItems = this._config.max_items ?? 3;
+    const navigationPath = this._config.navigation_path ?? "";
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        .editor {
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+          padding: 8px 0;
+          font-family: inherit;
+          color: var(--primary-text-color, #212121);
+        }
+        label {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          font-size: 0.85rem;
+          font-weight: 600;
+        }
+        input {
+          padding: 8px 10px;
+          border-radius: 6px;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.2));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          font-size: 0.9rem;
+        }
+      </style>
+      <div class="editor">
+        <label>
+          Card title
+          <input type="text" data-field="title" value="${escapeHtml(title)}" />
+        </label>
+        <label>
+          Active orders entity
+          <input type="text" data-field="entity" value="${escapeHtml(entity)}" />
+        </label>
+        <label>
+          Items shown in summary
+          <input type="number" min="1" max="10" data-field="max_items" value="${escapeHtml(maxItems)}" />
+        </label>
+        <label>
+          Optional navigation path (leave blank for pop-up)
+          <input type="text" data-field="navigation_path" placeholder="/dashboard-office/orders" value="${escapeHtml(navigationPath)}" />
+        </label>
+      </div>
+    `;
+
+    for (const input of this.shadowRoot.querySelectorAll("input")) {
+      input.addEventListener("change", (e) => {
+        const field = e.target.getAttribute("data-field");
+        if (field === "max_items") {
+          const val = Number(e.target.value);
+          this._config = {
+            ...this._config,
+            max_items: Number.isFinite(val) && val >= 1 ? Math.min(10, Math.round(val)) : 3,
+          };
+        } else {
+          this._config = { ...this._config, [field]: e.target.value };
+        }
+        this._emitChange();
+      });
+    }
+  }
+}
+
 if (!customElements.get("order-tracker-card")) {
   customElements.define("order-tracker-card", OrderTrackerCard);
 }
 if (!customElements.get("order-tracker-card-editor")) {
   customElements.define("order-tracker-card-editor", OrderTrackerCardEditor);
+}
+if (!customElements.get("order-tracker-summary-card")) {
+  customElements.define("order-tracker-summary-card", OrderTrackerSummaryCard);
+}
+if (!customElements.get("order-tracker-summary-card-editor")) {
+  customElements.define("order-tracker-summary-card-editor", OrderTrackerSummaryCardEditor);
 }
 
 window.customCards = window.customCards || [];
@@ -1352,6 +2130,14 @@ if (!window.customCards.some((card) => card.type === "order-tracker-card")) {
     type: "order-tracker-card",
     name: "Order Tracker Card",
     description: "Displays UK shopping orders with sort/filter controls and receipt confirmation before archiving.",
+    preview: true,
+  });
+}
+if (!window.customCards.some((card) => card.type === "order-tracker-summary-card")) {
+  window.customCards.push({
+    type: "order-tracker-summary-card",
+    name: "Order Tracker Summary Card",
+    description: "Shows the next 3 expected arrivals and opens the full Order Tracker pop-up screen when clicked.",
     preview: true,
   });
 }

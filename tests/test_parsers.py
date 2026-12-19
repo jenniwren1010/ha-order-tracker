@@ -276,3 +276,94 @@ def test_llm_ollama_fallback():
     assert res is not None
     assert res.retailer == "Crafty"
     assert res.expected_delivery_date == "2026-12-20"
+
+
+def test_gemini_404_auto_discovers_working_model_and_enriches_items():
+    from custom_components.order_tracker.parser import llm_extractor
+
+    llm_extractor._DISCOVERED_GEMINI_MODEL = None
+
+    class _Http404Error(Exception):
+        status = 404
+
+    calls: list[str] = []
+
+    async def fake_post(url, _payload, _headers):
+        calls.append(url)
+        if "gemini-2.5-flash" in url:
+            raise _Http404Error("404 Not Found")
+        assert "gemini-flash-latest" in url
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"is_order": true, "retailer": "IKEA", '
+                                    '"items_summary": "BILLY Bookcase White", '
+                                    '"order_number": "15509998887777", '
+                                    '"status": "out_for_delivery", '
+                                    '"expected_delivery_date": "2026-12-19", '
+                                    '"delivery_window": "10:00–11:00", '
+                                    '"carrier": "DPD", "confidence": 0.94}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    async def fake_get(_url):
+        return {
+            "models": [
+                {
+                    "name": "models/gemini-flash-latest",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"],
+                },
+            ]
+        }
+
+    # Has generic "Order items" from deterministic parser so Tier 3 should enrich it
+    msg = RawEmailMessage(
+        uid="12",
+        message_id="<ikea-1@example.com>",
+        sender="DPD <noreply@dpd.co.uk>",
+        subject="Your IKEA parcel is out for delivery today between 10:00 and 11:00",
+        date="2026-12-19T08:00:00+00:00",
+        text_body="Parcel number: 15509998887777. Containing your BILLY Bookcase White.",
+        html_body="",
+    )
+    res = run_async(
+        parse_email(
+            msg,
+            ai_mode=AI_MODE_GEMINI,
+            ai_model="gemini-2.5-flash",
+            ai_api_key="test-key",
+            http_post=fake_post,
+            http_get=fake_get,
+        )
+    )
+    assert res is not None
+    assert res.items_summary == "BILLY Bookcase White"
+    assert len(calls) == 2
+    llm_extractor._DISCOVERED_GEMINI_MODEL = None
+
+
+def test_self_sent_email_without_order_or_tracking_is_ignored():
+    msg = RawEmailMessage(
+        uid="13",
+        message_id="<self-1@example.com>",
+        sender="Alex Shopper <shopper@example.com>",
+        subject="Your order question",
+        date="2026-12-19T08:00:00+00:00",
+        text_body="Hi, just checking on your order from last week.",
+        html_body="",
+    )
+    res = run_async(parse_email(msg, self_email="shopper@example.com"))
+    assert res is None

@@ -150,6 +150,10 @@ def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> Email
 
 
 HttpPostFn = Callable[[str, dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
+HttpGetFn = Callable[[str], Awaitable[dict[str, Any]]]
+
+_DISCOVERED_GEMINI_MODEL: str | None = None
+_EXCLUDED_MODEL_TOKENS = ("embedding", "tts", "image", "audio", "live", "imagen", "veo", "whisper")
 
 
 async def _default_post(
@@ -173,6 +177,87 @@ async def _default_post(
             return await resp.json()
 
 
+async def _default_get(url: str, session: Any | None = None) -> dict[str, Any]:
+    """Perform an async JSON GET using the provided aiohttp session."""
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    if session is not None:
+        async with session.get(url, timeout=timeout) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+    async with aiohttp.ClientSession(timeout=timeout) as temp_session:
+        async with temp_session.get(url) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+
+async def _discover_gemini_model(
+    base_url: str,
+    api_key: str,
+    *,
+    session: Any | None = None,
+    http_get: HttpGetFn | None = None,
+) -> str | None:
+    """Query Gemini's models endpoint and pick a working Flash model supporting generateContent."""
+    global _DISCOVERED_GEMINI_MODEL
+    if _DISCOVERED_GEMINI_MODEL:
+        return _DISCOVERED_GEMINI_MODEL
+
+    list_url = f"{base_url.rstrip('/')}?key={api_key.strip()}"
+    try:
+        if http_get is not None:
+            data = await http_get(list_url)
+        else:
+            data = await _default_get(list_url, session=session)
+    except Exception as err:
+        _LOGGER.warning("Unable to discover available Gemini models: %s", err)
+        return None
+
+    models = data.get("models") or []
+    candidates: list[str] = []
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        methods = entry.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        name = str(entry.get("name") or "").strip()
+        if name.startswith("models/"):
+            name = name[len("models/"):]
+        low = name.lower()
+        if "flash" not in low:
+            continue
+        if any(tok in low for tok in _EXCLUDED_MODEL_TOKENS):
+            continue
+        candidates.append(name)
+
+    if not candidates:
+        return None
+
+    # Prefer gemini-flash-latest, then newer flash models
+    chosen: str | None = None
+    for preferred in ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"):
+        if preferred in candidates:
+            chosen = preferred
+            break
+    if chosen is None:
+        candidates.sort(reverse=True)
+        chosen = candidates[0]
+
+    _DISCOVERED_GEMINI_MODEL = chosen
+    _LOGGER.info("Auto-selected available Gemini model: %s", chosen)
+    return chosen
+
+
+def _is_not_found_error(err: Exception) -> bool:
+    if getattr(err, "status", None) == 404:
+        return True
+    msg = str(err)
+    return "404" in msg or "Not Found" in msg
+
+
 async def extract_with_llm(
     email_msg: RawEmailMessage,
     *,
@@ -182,8 +267,10 @@ async def extract_with_llm(
     api_key: str = "",
     session: Any | None = None,
     http_post: HttpPostFn | None = None,
+    http_get: HttpGetFn | None = None,
 ) -> EmailParseResult | None:
     """Tier 3: Optional AI fallback using local Ollama or Google Gemini API."""
+    global _DISCOVERED_GEMINI_MODEL
     if ai_mode == AI_MODE_NONE or not ai_mode:
         return None
 
@@ -211,8 +298,7 @@ async def extract_with_llm(
                 _LOGGER.warning("Gemini AI fallback enabled, but no API key is configured")
                 return None
             base_url = (endpoint or DEFAULT_GEMINI_ENDPOINT).rstrip("/")
-            selected_model = (model or DEFAULT_GEMINI_MODEL).strip()
-            url = f"{base_url}/{selected_model}:generateContent?key={api_key.strip()}"
+            selected_model = (_DISCOVERED_GEMINI_MODEL or model or DEFAULT_GEMINI_MODEL).strip()
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -220,10 +306,33 @@ async def extract_with_llm(
                     "temperature": 0.1,
                 },
             }
-            if http_post is not None:
-                resp_data = await http_post(url, payload, headers)
-            else:
-                resp_data = await _default_post(url, payload, headers, session=session)
+
+            async def _call_gemini(model_name: str) -> dict[str, Any]:
+                req_url = f"{base_url}/{model_name}:generateContent?key={api_key.strip()}"
+                if http_post is not None:
+                    return await http_post(req_url, payload, headers)
+                return await _default_post(req_url, payload, headers, session=session)
+
+            try:
+                resp_data = await _call_gemini(selected_model)
+            except Exception as err:
+                if not _is_not_found_error(err):
+                    raise
+                _LOGGER.warning(
+                    "Gemini model '%s' returned 404; discovering an available Flash model",
+                    selected_model,
+                )
+                _DISCOVERED_GEMINI_MODEL = None
+                discovered = await _discover_gemini_model(
+                    base_url,
+                    api_key,
+                    session=session,
+                    http_get=http_get,
+                )
+                if not discovered or discovered == selected_model:
+                    raise
+                resp_data = await _call_gemini(discovered)
+
             candidates = resp_data.get("candidates") or []
             parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
             raw_text = str(parts[0].get("text") or "") if parts else ""

@@ -105,6 +105,21 @@ In the same **Configure** screen you can adjust:
 
 The integration automatically serves and registers the bundled card at `/order_tracker/order-tracker-card.js`.
 
+### Summary Card (Next 3 Expected + Click-Through Pop-Up)
+For a compact dashboard (like an office dashboard), add the **Order Tracker Summary Card**. It displays the **next 3 items expected to arrive** and opens the **full Order Tracker screen in a pop-up modal** when clicked (no `browser_mod` or extra add-ons needed):
+
+1. Open your dashboard (e.g. **Office Dashboard**) → **Edit Dashboard** → **Add card**.
+2. Search for **Order Tracker Summary Card**, or add in YAML:
+   ```yaml
+   type: custom:order-tracker-summary-card
+   title: Orders
+   entity: sensor.order_tracker_active
+   max_items: 3
+   ```
+
+*(Optional: set `navigation_path: /your-dashboard/orders` if you'd rather jump to a separate dashboard view instead of opening the pop-up.)*
+
+### Full Order Tracker Card
 1. Open any Lovelace dashboard → click the **pencil icon** (Edit Dashboard).
 2. Click **Add card** → search for **Order Tracker Card**.
 3. Or add manually in YAML:

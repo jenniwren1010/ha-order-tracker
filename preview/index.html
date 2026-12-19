@@ -141,6 +141,11 @@
       </div>
     </div>
 
+    <div class="log-panel">
+      <h2>Office Dashboard Summary Card (Next 3 Expected — click to open full pop-up)</h2>
+      <div id="summary-mount"></div>
+    </div>
+
     <div id="card-mount"></div>
 
     <div class="log-panel">
@@ -304,6 +309,14 @@
       logEl.prepend(li);
     }
 
+    const summaryCard = document.createElement("order-tracker-summary-card");
+    summaryCard.setConfig({
+      title: "Orders",
+      entity: "sensor.order_tracker_active",
+      max_items: 3,
+    });
+    document.getElementById("summary-mount").appendChild(summaryCard);
+
     const card = document.createElement("order-tracker-card");
     let isCompact = false;
     card.setConfig({
@@ -335,7 +348,7 @@
         if (!o.archived) counts[o.status] = (counts[o.status] || 0) + 1;
       }
 
-      card.hass = {
+      const mockHass = {
         states: {
           "sensor.order_tracker_active": {
             state: String(active.length),
@@ -388,6 +401,19 @@
               target.updated_at = nowIso;
               if (data.archive_immediately) target.archived = true;
             }
+          } else if (service === "confirm_and_archive_bulk") {
+            const ids = new Set(data.order_ids || []);
+            const nowIso = new Date().toISOString();
+            for (const o of orders) {
+              if (ids.has(o.order_id)) {
+                o.status = "delivered";
+                o.delivered_at = o.delivered_at || nowIso;
+                o.receipt_confirmed = true;
+                o.receipt_confirmed_at = nowIso;
+                o.archived = true;
+                o.updated_at = nowIso;
+              }
+            }
           } else if (service === "archive_order") {
             const target = orders.find((o) => o.order_id === data.order_id);
             if (target && target.receipt_confirmed === true) {
@@ -407,6 +433,8 @@
           syncHass();
         },
       };
+      summaryCard.hass = mockHass;
+      card.hass = mockHass;
     }
 
     syncHass();

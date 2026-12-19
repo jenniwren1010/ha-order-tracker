@@ -147,6 +147,11 @@ class OrderStore:
             removed = self.processed_ids.pop(0)
             self._processed_set.discard(removed)
 
+    def clear_processed_ids(self) -> None:
+        """Clear processed email IDs so the next scan re-parses emails cleanly."""
+        self.processed_ids.clear()
+        self._processed_set.clear()
+
     def _find_matching_order(self, result: EmailParseResult) -> Order | None:
         """Find an existing order using the 3-step matching cascade."""
         norm_retailer = normalize_retailer(result.retailer)
@@ -230,8 +235,13 @@ class OrderStore:
             self.orders[new_order.order_id] = new_order
             return new_order, None, True
 
-        # Merge into existing order
+        # Merge into existing order (never un-archive already archived orders)
         old_status = existing.status
+        if existing.archived:
+            if email_id and email_id not in existing.source_email_ids:
+                existing.source_email_ids.append(email_id)
+            return existing, old_status, False
+
         existing_dt = _parse_iso_dt(existing.last_email_date)
         incoming_is_newer = existing_dt is None or incoming_dt >= existing_dt
 
@@ -406,6 +416,22 @@ class OrderStore:
             order.archived = True
         order.updated_at = now_iso
         return order, old_status
+
+    def confirm_and_archive_bulk(
+        self,
+        order_ids: list[str],
+    ) -> list[tuple[Order, str | None]]:
+        """Confirm receipt and archive multiple orders at once."""
+        results: list[tuple[Order, str | None]] = []
+        seen: set[str] = set()
+        for oid in order_ids:
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            order, old_status = self.confirm_received(oid, archive_immediately=True)
+            if order is not None:
+                results.append((order, old_status))
+        return results
 
     def mark_delivered(self, order_id: str) -> tuple[Order | None, str | None]:
         """Mark an order as delivered and confirm receipt."""

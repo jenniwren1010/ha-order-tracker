@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..const import AI_MODE_NONE
-from .llm_extractor import HttpPostFn, extract_with_llm
+from .llm_extractor import HttpGetFn, HttpPostFn, extract_with_llm
 from .models import (
     CustomRule,
     EmailParseResult,
@@ -48,6 +48,8 @@ def _needs_llm_fallback(result: EmailParseResult | None) -> bool:
         return True
     if not result.retailer or result.retailer == "Unknown Retailer":
         return True
+    if not result.items_summary or result.items_summary == "Order items":
+        return True
     if not result.expected_delivery_date and result.status not in ("delivered", "cancelled"):
         return True
     return False
@@ -62,8 +64,11 @@ async def parse_email(
     ai_api_key: str = "",
     ignored_senders: str | list[str] | None = None,
     custom_rules: str | list[CustomRule] | None = None,
+    self_email: str = "",
+    allow_llm: bool = True,
     session: Any | None = None,
     http_post: HttpPostFn | None = None,
+    http_get: HttpGetFn | None = None,
 ) -> EmailParseResult | None:
     """Run the 3-tier extraction pipeline on a RawEmailMessage."""
     # Ignored sender check
@@ -85,8 +90,14 @@ async def parse_email(
     elif tier2 is not None:
         best = tier2
 
+    # Drop self-sent emails unless an explicit order number or tracking number matched
+    self_low = (self_email or "").strip().lower()
+    if self_low and self_low in sender_low:
+        if best is None or (not best.order_number and not best.tracking_number):
+            return None
+
     # Tier 3: Optional AI fallback when configured and confidence/fields are insufficient
-    if ai_mode and ai_mode != AI_MODE_NONE and _needs_llm_fallback(best):
+    if allow_llm and ai_mode and ai_mode != AI_MODE_NONE and _needs_llm_fallback(best):
         tier3 = await extract_with_llm(
             email_msg,
             ai_mode=ai_mode,
@@ -95,6 +106,7 @@ async def parse_email(
             api_key=ai_api_key,
             session=session,
             http_post=http_post,
+            http_get=http_get,
         )
         if tier3 is not None:
             if best is None or tier3.confidence >= best.confidence:

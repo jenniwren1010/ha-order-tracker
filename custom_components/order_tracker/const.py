@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "order_tracker"
 NAME = "Order Tracker"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Home Assistant storage
 STORAGE_VERSION = 1
@@ -47,7 +47,7 @@ DEFAULT_AI_MODE = "none"
 DEFAULT_OLLAMA_ENDPOINT = "http://localhost:11434/api/generate"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
 DEFAULT_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
 DEFAULT_IGNORED_SENDERS = ""
 DEFAULT_CUSTOM_RULES = ""
 
@@ -141,6 +141,7 @@ SERVICE_ADD_ORDER = "add_order"
 SERVICE_UPDATE_ORDER = "update_order"
 SERVICE_MARK_DELIVERED = "mark_delivered"
 SERVICE_CONFIRM_RECEIVED = "confirm_received"
+SERVICE_CONFIRM_AND_ARCHIVE_BULK = "confirm_and_archive_bulk"
 SERVICE_ARCHIVE_ORDER = "archive_order"
 SERVICE_CLEAR_DELIVERED = "clear_delivered"
 

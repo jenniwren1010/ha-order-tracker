@@ -138,3 +138,31 @@ def test_coordinator_confirm_received_archive_immediately():
     assert archived.archived is True
     assert len(coordinator.data["active"]) == 0
     assert len(coordinator.data["delivered_recent"]) == 0
+
+
+def test_coordinator_bulk_confirm_and_force_rescan():
+    hass = _FakeHass()
+    msgs = [
+        parse_eml_bytes(load_fixture_bytes("amazon_uk_confirmation.eml"), uid="1"),
+    ]
+    fake_imap = _FakeImapClient(msgs)
+    coordinator = OrderTrackerCoordinator(hass, _make_entry(), imap_client=fake_imap)
+
+    data = run_async(coordinator._async_update_data())
+    assert len(data["active"]) == 1
+    oid = data["active"][0]["order_id"]
+
+    # Normal scan skips processed IDs
+    run_async(coordinator.async_scan_now(force_rescan=False))
+    assert fake_imap.calls == 2
+    assert len(coordinator.store.processed_ids) == 1
+
+    # Force rescan clears processed IDs and re-fetches
+    run_async(coordinator.async_scan_now(force_rescan=True))
+    assert fake_imap.calls == 3
+
+    # Bulk confirm & archive clears the order cleanly
+    count = run_async(coordinator.async_confirm_and_archive_bulk([oid]))
+    assert count == 1
+    assert len(coordinator.data["active"]) == 0
+    assert len(coordinator.data["delivered_recent"]) == 0

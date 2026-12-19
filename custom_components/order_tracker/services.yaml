@@ -1,6 +1,13 @@
 scan_now:
   name: Scan now
   description: Trigger an immediate IMAP scan for order and delivery emails.
+  fields:
+    force_rescan:
+      name: Force rescan
+      description: Re-parse emails within the lookback window to enrich missing item details (never un-archives archived orders).
+      default: false
+      selector:
+        boolean:
 
 add_order:
   name: Add order
@@ -103,6 +110,17 @@ confirm_received:
       default: false
       selector:
         boolean:
+
+confirm_and_archive_bulk:
+  name: Confirm and archive bulk
+  description: Confirm receipt and archive multiple selected orders at once.
+  fields:
+    order_ids:
+      name: Order IDs
+      description: List of order IDs you have received and want to archive.
+      required: true
+      selector:
+        object:
 
 mark_delivered:
   name: Mark delivered

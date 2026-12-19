@@ -34,6 +34,7 @@ class _OrderTrackerBaseSensor(CoordinatorEntity[OrderTrackerCoordinator], Sensor
 
     _attr_has_entity_name = False
     _attr_native_unit_of_measurement = "orders"
+    _unrecorded_attributes = frozenset({"orders"})
 
     def __init__(self, coordinator: OrderTrackerCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator)

@@ -18,6 +18,7 @@ from .const import (
     CONF_AI_MODEL,
     CONF_AUTO_ARCHIVE_DAYS,
     CONF_CUSTOM_RULES,
+    CONF_EMAIL,
     CONF_IGNORED_SENDERS,
     CONF_LOOKBACK_DAYS,
     CONF_SCAN_INTERVAL,
@@ -133,6 +134,11 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ai_api_key = str(self.options.get(CONF_AI_API_KEY, ""))
         ignored_senders = str(self.options.get(CONF_IGNORED_SENDERS, DEFAULT_IGNORED_SENDERS))
         custom_rules = str(self.options.get(CONF_CUSTOM_RULES, DEFAULT_CUSTOM_RULES))
+        self_email = str(self.entry.data.get(CONF_EMAIL, ""))
+
+        # Prioritize the 35 newest emails for LLM enrichment per scan to stay fast & quota-friendly
+        max_llm_calls = 35
+        llm_eligible_keys = {m.dedup_key for m in emails[-max_llm_calls:]} if len(emails) > max_llm_calls else {m.dedup_key for m in emails}
 
         status_events: list[tuple[Order, str | None]] = []
 
@@ -149,6 +155,8 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ai_api_key=ai_api_key,
                     ignored_senders=ignored_senders,
                     custom_rules=custom_rules,
+                    self_email=self_email,
+                    allow_llm=(dedup_key in llm_eligible_keys),
                     session=session,
                     http_post=self._http_post,
                 )
@@ -177,8 +185,11 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return self.store.build_snapshot()
 
-    async def async_scan_now(self) -> None:
+    async def async_scan_now(self, *, force_rescan: bool = False) -> None:
         """Trigger an immediate IMAP scan."""
+        await self.async_initialize()
+        if force_rescan:
+            self.store.clear_processed_ids()
         await self.async_refresh()
 
     async def async_add_order(
@@ -261,6 +272,19 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._fire_status_changed(order, old_status)
         self.async_set_updated_data(self.store.build_snapshot())
         return order
+
+    async def async_confirm_and_archive_bulk(self, order_ids: list[str]) -> int:
+        """Confirm receipt and archive multiple orders at once."""
+        await self.async_initialize()
+        results = self.store.confirm_and_archive_bulk(order_ids)
+        if not results:
+            return 0
+        await self.store.async_save()
+        for order, old_status in results:
+            if old_status != order.status:
+                self._fire_status_changed(order, old_status)
+        self.async_set_updated_data(self.store.build_snapshot())
+        return len(results)
 
     async def async_mark_delivered(self, order_id: str) -> Order | None:
         """Mark an order as delivered and confirm receipt."""
