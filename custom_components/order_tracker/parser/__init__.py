@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..const import AI_MODE_NONE
+from ..const import AI_MODE_NONE, KNOWN_CARRIERS
 from .llm_extractor import HttpGetFn, HttpPostFn, LlmTransientError, extract_with_llm
 from .models import (
     CustomRule,
@@ -48,7 +48,7 @@ def _needs_llm_fallback(result: EmailParseResult | None) -> bool:
         return True
     if result.confidence < LLM_CONFIDENCE_THRESHOLD:
         return True
-    if not result.retailer or result.retailer == "Unknown Retailer":
+    if not result.retailer or result.retailer == "Unknown Retailer" or result.retailer in KNOWN_CARRIERS:
         return True
     if not result.items_summary or result.items_summary == "Order items":
         return True

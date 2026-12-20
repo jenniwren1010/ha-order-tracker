@@ -11,6 +11,7 @@ A self-hosted, **read-only** Home Assistant 2026.x custom integration and zero-d
 - Deduplicates and merges updates (*Ordered → Dispatched → In Transit → Out for Delivery → Delivered*) into one tidy entry per parcel.
 - **Search, sort & filter controls** right on the dashboard card (instant search across nicknames, shops, items, and email snippets; filter by **Status**, **Company**, and **Due Date**; sort by due date, company, status stage, or recently updated).
 - **Order Details & Full Email History:** click any order to inspect every linked email's sender, subject, date, readable snippet, and extracted **£ order total**, set a **friendly nickname**, **merge** duplicates into an existing order, or **dismiss** false positives as *"Not an order"* (with optional sender ignore).
+- **Mystery Courier Detective:** hunts harder for hidden sender clues inside Royal Mail / Evri / DPD emails, tags unlinked courier-only parcels with a **Mystery parcel** badge, and highlights **★ Possible Matches** inside **Details** for one-click **Link & Merge**.
 - **Archived History tab & mandatory receipt confirmation:** courier "Delivered" emails never archive automatically — you tick **Received** first, and archived orders stay browsable in the **Archived** tab (with one-click **Unarchive**).
 
 ---

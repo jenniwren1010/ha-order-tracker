@@ -1,5 +1,5 @@
 /**
- * Home Assistant Local Order Tracker Card (v1.3.0)
+ * Home Assistant Local Order Tracker Card (v1.3.1)
  * Zero-dependency ES module custom Lovelace cards:
  * - custom:order-tracker-card (full tracker: search, sort, filter, detail view, email history, nicknames, merge, dismiss, archived tab)
  * - custom:order-tracker-summary-card (next 3 upcoming arrivals + click-through native top-layer pop-up)
@@ -17,6 +17,127 @@ const STATUS_META = {
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const COURIER_RETAILERS = new Set([
+  "royal mail",
+  "evri",
+  "hermes",
+  "dpd",
+  "yodel",
+  "dhl",
+  "ups",
+  "fedex",
+  "inpost",
+  "amazon logistics",
+]);
+
+function isGenericItems(summary) {
+  const low = String(summary || "").trim().toLowerCase();
+  return !low || low === "order items" || low === "unknown item" || low === "parcel";
+}
+
+function isMysteryCourierOrder(order) {
+  if (!order || order.archived) return false;
+  if ((order.nickname || "").trim()) return false;
+  if (!isGenericItems(order.items_summary)) return false;
+  const retLow = String(order.retailer || "").trim().toLowerCase();
+  return COURIER_RETAILERS.has(retLow);
+}
+
+function orderRefDateMs(order) {
+  for (const field of ["expected_delivery_date", "last_email_date", "created_at", "updated_at"]) {
+    const val = order?.[field];
+    if (!val) continue;
+    const d = field === "expected_delivery_date" ? parseLocalDate(val) : new Date(val);
+    if (d && !Number.isNaN(d.getTime())) return d.getTime();
+  }
+  return null;
+}
+
+function findLikelyMatches(order, allOrders) {
+  if (!order || order.archived) return [];
+  const targetCarrier = String(order.carrier || (COURIER_RETAILERS.has(String(order.retailer || "").toLowerCase()) ? order.retailer : "")).trim().toLowerCase();
+  const targetEta = parseLocalDate(order.expected_delivery_date);
+  const targetRefMs = orderRefDateMs(order);
+  const targetOrderNo = String(order.order_number || "").replace(/[\s#]+/g, "").toUpperCase();
+  const targetTrack = String(order.tracking_number || "").replace(/[\s\-]+/g, "").toUpperCase();
+  const snippetBlob = Array.isArray(order.email_history)
+    ? order.email_history.map((e) => `${e?.subject || ""} ${e?.snippet || ""}`).join(" ").toUpperCase()
+    : "";
+
+  const scored = [];
+  for (const cand of allOrders) {
+    if (!cand || cand.archived || cand.order_id === order.order_id) continue;
+    if (cand.status === "cancelled") continue;
+
+    let score = 0;
+    const reasons = [];
+
+    const candOrderNo = String(cand.order_number || "").replace(/[\s#]+/g, "").toUpperCase();
+    const candTrack = String(cand.tracking_number || "").replace(/[\s\-]+/g, "").toUpperCase();
+    if (candOrderNo && candOrderNo.length >= 5 && (candOrderNo === targetOrderNo || snippetBlob.includes(candOrderNo))) {
+      score += 50;
+      reasons.push("Order # clue");
+    }
+    if (candTrack && candTrack.length >= 8 && (candTrack === targetTrack || snippetBlob.includes(candTrack))) {
+      score += 50;
+      reasons.push("Tracking # clue");
+    }
+
+    const candCarrier = String(cand.carrier || "").trim().toLowerCase();
+    if (targetCarrier && candCarrier && targetCarrier === candCarrier) {
+      score += 40;
+      reasons.push(`Same carrier (${cand.carrier})`);
+    }
+
+    const candEta = parseLocalDate(cand.expected_delivery_date);
+    if (targetEta && candEta) {
+      const diff = Math.abs(Math.round((candEta.getTime() - targetEta.getTime()) / 86400000));
+      if (diff === 0) {
+        score += 35;
+        reasons.push("Same due date");
+      } else if (diff <= 2) {
+        score += 25;
+        reasons.push(`Due within ${diff}d`);
+      }
+    } else if (targetRefMs !== null) {
+      const candRefMs = orderRefDateMs(cand);
+      if (candRefMs !== null) {
+        const diffDays = Math.round((targetRefMs - candRefMs) / 86400000);
+        if (diffDays >= 0 && diffDays <= 7) {
+          score += 20;
+          reasons.push(diffDays === 0 ? "Same day" : `Ordered ${diffDays}d earlier`);
+        }
+      }
+    }
+
+    if (["dispatched", "in_transit", "ordered", "delayed"].includes(cand.status)) {
+      score += 15;
+      if (cand.status === "dispatched" || cand.status === "in_transit") {
+        reasons.push(STATUS_META[cand.status]?.label || cand.status);
+      }
+    }
+
+    if (!isGenericItems(cand.items_summary) || (cand.nickname || "").trim()) {
+      score += 10;
+    }
+
+    // Prefer real shop names over another mystery courier row
+    if (!COURIER_RETAILERS.has(String(cand.retailer || "").trim().toLowerCase())) {
+      score += 10;
+    }
+
+    if (score >= 35) {
+      scored.push({
+        order: cand,
+        score,
+        reason: reasons.slice(0, 3).join(" · "),
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 3);
+}
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -788,6 +909,26 @@ class OrderTrackerCard extends HTMLElement {
       });
     }
 
+    for (const btn of root.querySelectorAll('[data-action="quick-merge"]')) {
+      btn.addEventListener("click", async () => {
+        const srcId = this._selectedOrderId;
+        const tgtId = btn.getAttribute("data-target-id");
+        if (!srcId || !tgtId || srcId === tgtId) return;
+        await this._callService("merge_orders", {
+          source_order_id: srcId,
+          target_order_id: tgtId,
+        });
+        this._selectedOrderId = tgtId;
+        const merged = this._findOrderById(tgtId);
+        this._detailNicknameDraft = merged?.nickname || "";
+        this._detailMergeTargetId = "";
+        this._confirmingMerge = false;
+        this._detailNotice = "Linked & merged into this order.";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
     for (const btn of root.querySelectorAll('[data-action="open-detail"]')) {
       btn.addEventListener("click", () => {
         const orderId = btn.getAttribute("data-order-id");
@@ -852,6 +993,8 @@ class OrderTrackerCard extends HTMLElement {
     const isArchived = order.archived === true;
     const isConfirmed = order.receipt_confirmed === true;
     const isCourierDeliveredUnconfirmed = order.status === "delivered" && !isConfirmed && !isArchived;
+    const isMystery = isMysteryCourierOrder(order);
+    const matchCount = isMystery ? findLikelyMatches(order, this._getAllNonArchivedOrders()).length : 0;
     const etaClasses = [
       "eta-badge",
       eta.isOverdue ? "eta-overdue" : "",
@@ -873,6 +1016,15 @@ class OrderTrackerCard extends HTMLElement {
           <div class="order-badges">
             <span class="status-pill" style="--pill-color: ${meta.color};">${escapeHtml(meta.label)}</span>
             <span class="${etaClasses}">${escapeHtml(eta.text)}</span>
+            ${
+              isMystery
+                ? `<button type="button" class="mystery-badge" data-action="open-detail" data-order-id="${escapeHtml(order.order_id)}" title="Open details to inspect email clues or match with an order">${
+                    matchCount > 0
+                      ? `★ ${matchCount} possible match${matchCount === 1 ? "" : "es"}`
+                      : "Mystery parcel · tap to match"
+                  }</button>`
+                : ""
+            }
             ${
               isConfirmed && !isArchived
                 ? `<span class="confirm-badge confirmed" aria-label="Receipt confirmed">✓ Confirmed</span>`
@@ -922,17 +1074,62 @@ class OrderTrackerCard extends HTMLElement {
     const history = Array.isArray(order.email_history) ? [...order.email_history] : [];
     history.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
 
-    const mergeCandidates = this._getAllNonArchivedOrders()
-      .filter((o) => o && o.order_id && o.order_id !== order.order_id)
+    const allNonArchived = this._getAllNonArchivedOrders();
+    const isMysteryOrGeneric = !order.archived && (isMysteryCourierOrder(order) || isGenericItems(order.items_summary));
+    const likelyMatches = isMysteryOrGeneric ? findLikelyMatches(order, allNonArchived) : [];
+    const likelyIds = new Set(likelyMatches.map((m) => m.order.order_id));
+
+    const otherCandidates = allNonArchived
+      .filter((o) => o && o.order_id && o.order_id !== order.order_id && !likelyIds.has(o.order_id))
       .sort((a, b) => (a.retailer || "").localeCompare(b.retailer || ""));
 
-    const mergeOptionsHtml = mergeCandidates
-      .map((o) => {
-        const label = `${o.retailer} — ${getDisplayTitle(o)}${o.order_number ? ` (#${o.order_number})` : ""}`;
-        const truncated = label.length > 72 ? `${label.slice(0, 69)}...` : label;
-        return `<option value="${escapeHtml(o.order_id)}" ${this._detailMergeTargetId === o.order_id ? "selected" : ""}>${escapeHtml(truncated)}</option>`;
-      })
-      .join("");
+    const formatMergeOpt = (o, prefix = "") => {
+      const label = `${prefix}${o.retailer} — ${getDisplayTitle(o)}${o.order_number ? ` (#${o.order_number})` : ""}`;
+      const truncated = label.length > 74 ? `${label.slice(0, 71)}...` : label;
+      return `<option value="${escapeHtml(o.order_id)}" ${this._detailMergeTargetId === o.order_id ? "selected" : ""}>${escapeHtml(truncated)}</option>`;
+    };
+
+    const mergeCandidatesCount = likelyMatches.length + otherCandidates.length;
+    const mergeOptionsHtml = [
+      likelyMatches.length
+        ? `<optgroup label="★ Likely matches">${likelyMatches.map((m) => formatMergeOpt(m.order, "★ ")).join("")}</optgroup>`
+        : "",
+      otherCandidates.length
+        ? `<optgroup label="${likelyMatches.length ? "All other orders" : "Orders"}">${otherCandidates.map((o) => formatMergeOpt(o)).join("")}</optgroup>`
+        : "",
+    ].join("");
+
+    const likelyPanelHtml = likelyMatches.length
+      ? `
+        <div class="likely-panel">
+          <div class="likely-title">★ Possible Matches — Could this be one of these?</div>
+          <ul class="likely-list">
+            ${likelyMatches
+              .map(({ order: cand, reason }) => {
+                const cMeta = STATUS_META[cand.status] || STATUS_META.ordered;
+                const cEta = formatEta(cand, today);
+                return `
+                  <li class="likely-item">
+                    <div class="likely-main">
+                      <div class="likely-head">
+                        <span class="retailer">${escapeHtml(cand.retailer)}</span>
+                        <span class="items">${escapeHtml(getDisplayTitle(cand))}</span>
+                      </div>
+                      <div class="likely-meta">
+                        <span class="status-pill" style="--pill-color: ${cMeta.color};">${escapeHtml(cMeta.label)}</span>
+                        <span class="eta-badge">${escapeHtml(cEta.text)}</span>
+                        ${reason ? `<span class="likely-reason">${escapeHtml(reason)}</span>` : ""}
+                      </div>
+                    </div>
+                    <button type="button" class="hdr-btn primary quick-merge-btn" data-action="quick-merge" data-target-id="${escapeHtml(cand.order_id)}">Link &amp; Merge</button>
+                  </li>
+                `;
+              })
+              .join("")}
+          </ul>
+        </div>
+      `
+      : "";
 
     const historyHtml = history.length
       ? history
@@ -1004,6 +1201,8 @@ class OrderTrackerCard extends HTMLElement {
 
         ${this._detailNotice ? `<div class="detail-notice" role="status">${escapeHtml(this._detailNotice)}</div>` : ""}
 
+        ${likelyPanelHtml}
+
         <div class="detail-section">
           <h3>Friendly Nickname</h3>
           <form id="nickname-form" class="inline-row">
@@ -1013,7 +1212,7 @@ class OrderTrackerCard extends HTMLElement {
         </div>
 
         ${
-          !order.archived && mergeCandidates.length > 0
+          !order.archived && mergeCandidatesCount > 0
             ? `
           <div class="detail-section">
             <h3>Merge into Another Order</h3>
@@ -1697,6 +1896,80 @@ class OrderTrackerCard extends HTMLElement {
           font-weight: 600;
           color: var(--primary-color, #03a9f4);
           background: color-mix(in srgb, var(--primary-color, #03a9f4) 12%, transparent);
+        }
+        .mystery-badge {
+          font-size: 0.7rem;
+          font-weight: 700;
+          padding: 2px 8px;
+          border-radius: 999px;
+          color: var(--warning-color, #f57c00);
+          background: color-mix(in srgb, var(--warning-color, #f57c00) 14%, transparent);
+          border: 1px dashed color-mix(in srgb, var(--warning-color, #f57c00) 55%, transparent);
+          white-space: nowrap;
+        }
+        .mystery-badge:hover {
+          background: color-mix(in srgb, var(--warning-color, #f57c00) 24%, transparent);
+        }
+        .likely-panel {
+          padding: 12px;
+          border-radius: 10px;
+          border: 1px solid color-mix(in srgb, var(--warning-color, #f57c00) 45%, transparent);
+          background: color-mix(in srgb, var(--warning-color, #f57c00) 8%, transparent);
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .likely-title {
+          font-size: 0.84rem;
+          font-weight: 700;
+          color: var(--warning-color, #e65100);
+        }
+        .likely-list {
+          list-style: none;
+          margin: 0;
+          padding: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .likely-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: var(--card-background-color, #ffffff);
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.12));
+          flex-wrap: wrap;
+        }
+        .likely-main {
+          flex: 1 1 200px;
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .likely-head {
+          display: flex;
+          align-items: baseline;
+          gap: 6px;
+          min-width: 0;
+          flex-wrap: wrap;
+        }
+        .likely-meta {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .likely-reason {
+          font-size: 0.72rem;
+          color: var(--secondary-text-color, #616161);
+        }
+        .quick-merge-btn {
+          font-size: 0.76rem;
+          padding: 6px 10px;
         }
         .detail-section {
           display: flex;

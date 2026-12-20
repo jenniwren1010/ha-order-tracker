@@ -401,3 +401,63 @@ def test_order_total_extraction_across_tiers():
     t1 = parse_schema_org(msg)
     assert t1 is not None
     assert t1.order_total == "£49.50"
+
+
+def test_royal_mail_sender_clue_and_courier_llm_trigger():
+    msg = RawEmailMessage(
+        uid="100",
+        message_id="<rm-clue-1@example.com>",
+        sender="Royal Mail <no-reply@royalmail.com>",
+        subject="Your Tracked 48 parcel is due today",
+        date="2026-12-20T07:30:00+00:00",
+        text_body="Sender: Cotswold Tea Co.\nTracking number: GB111222333GB\nDue today between 10:00 and 12:00.",
+        html_body="",
+    )
+    res = parse_uk_rules(msg)
+    assert res is not None
+    assert res.carrier == CARRIER_ROYAL_MAIL
+    assert res.retailer == "Cotswold Tea Co"
+
+    # When NO sender clue exists, retailer falls back to Royal Mail -> must trigger Gemini fallback
+    mystery = RawEmailMessage(
+        uid="101",
+        message_id="<rm-mystery-1@example.com>",
+        sender="Royal Mail <no-reply@royalmail.com>",
+        subject="Your parcel is due today",
+        date="2026-12-20T07:30:00+00:00",
+        text_body="Your Tracked 48 parcel GB444555666GB is due today.",
+        html_body="",
+    )
+    llm_called = {"flag": False}
+
+    async def fake_gemini(_url, _payload, _headers):
+        llm_called["flag"] = True
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"is_order": true, "retailer": "Royal Mail", '
+                                    '"items_summary": "Order items", '
+                                    '"status": "out_for_delivery", "carrier": "Royal Mail", '
+                                    '"confidence": 0.8}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    out = run_async(
+        parse_email(
+            mystery,
+            ai_mode=AI_MODE_GEMINI,
+            ai_api_key="test-key",
+            http_post=fake_gemini,
+        )
+    )
+    assert out is not None
+    assert llm_called["flag"] is True

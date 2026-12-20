@@ -170,6 +170,34 @@
 
     let orders = [
       {
+        order_id: "ord-rm-mystery",
+        retailer: "Royal Mail",
+        items_summary: "Order items",
+        order_number: null,
+        status: "out_for_delivery",
+        expected_delivery_date: isoOffset(0),
+        delivery_window: "09:30–12:30",
+        carrier: "Royal Mail",
+        tracking_number: "GB999888777GB",
+        tracking_url: "https://www.royalmail.com/track-your-item#/tracking-results/GB999888777GB",
+        receipt_confirmed: false,
+        receipt_confirmed_at: null,
+        email_history: [
+          {
+            email_id: "rm-mystery-1",
+            date: new Date(Date.now() - 1800000).toISOString(),
+            sender: "Royal Mail <no-reply@royalmail.com>",
+            subject: "Your parcel is due today",
+            snippet: "Your Royal Mail Tracked 48 parcel GB999888777GB is due to be delivered today between 09:30 and 12:30.",
+            detected_status: "out_for_delivery",
+            extracted_items: "Order items",
+            order_total: null,
+          },
+        ],
+        updated_at: new Date(Date.now() - 1800000).toISOString(),
+        archived: false,
+      },
+      {
         order_id: "ord-dpd-today",
         retailer: "Currys",
         items_summary: "Ninja Dual Zone Air Fryer",

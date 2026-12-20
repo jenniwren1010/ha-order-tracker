@@ -45,6 +45,7 @@ Return STRICT JSON ONLY (no markdown fences, no commentary) matching this schema
   "order_total": "string like '£24.99' or null",
   "confidence": 0.0 to 1.0
 }
+If this is a courier email (Royal Mail, Evri, DPD, Yodel, DHL, InPost, UPS, FedEx), look closely for ANY hidden sender/shop/marketplace clue (e.g. "sent by", "sender:", "on behalf of", brand name, eBay, Vinted, Etsy, Shopify) and put the SHOP name in "retailer" while keeping the courier in "carrier".
 If the email is a promotional newsletter, marketing email, password reset, bank statement, or otherwise NOT a real shopping order or delivery update, return {"is_order": false}."""
 
 

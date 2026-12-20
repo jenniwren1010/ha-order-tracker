@@ -347,22 +347,58 @@ def _detect_carrier(sender: str, subject: str, body: str) -> str | None:
     return None
 
 
+_SKIP_RETAILER_WORDS = {
+    "royal mail", "evri", "dpd", "yodel", "dhl", "ups", "fedex", "inpost",
+    "amazon logistics", "tracked", "express", "latest", "recent", "new",
+    "online", "next", "today", "special", "local", "royal", "first", "second",
+    "signed", "standard", "priority", "delivery", "parcel", "order", "item",
+    "your", "our", "the", "this", "that", "no-reply", "noreply", "orders",
+}
+
+
+def _clean_retailer_candidate(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    candidate = re.sub(r"\s+", " ", raw).strip().rstrip(".,;:-")
+    if len(candidate) < 2 or len(candidate) > 40:
+        return None
+    for _sender_re, text_re, name in _RETAILER_RULES:
+        if text_re and text_re.search(candidate):
+            return name
+    low = candidate.lower()
+    if low in _SKIP_RETAILER_WORDS:
+        return None
+    # Reject single generic adjectives that aren't shop names
+    words = low.split()
+    if len(words) == 1 and words[0] in _SKIP_RETAILER_WORDS:
+        return None
+    return candidate
+
+
 def _detect_retailer(sender: str, subject: str, body: str, carrier: str | None) -> str | None:
-    # 1. Explicit "Your <Retailer> order" / "parcel from <Retailer>" cues (skip courier names)
-    m_from = re.search(
-        r"\b(?:[Yy]our|[Aa])\s+(?:order|parcel|delivery)\s+(?:from|with)\s+([A-Z][A-Za-z0-9&'’\-. ]{1,36}?)(?=\s+(?:is|has|will|arriving|today|tomorrow|due|was|can)\b|[.,!\n](?!\w)|$)",
-        f"{subject}\n{body}",
-    )
-    if m_from:
-        candidate = m_from.group(1).strip().rstrip(".")
-        # If the captured name matches a known retailer rule (e.g. Amazon.co.uk -> Amazon UK), use canonical name
-        for _sender_re, text_re, name in _RETAILER_RULES:
-            if text_re and text_re.search(candidate):
-                return name
-        if candidate.lower() not in (
-            "royal mail", "evri", "dpd", "yodel", "dhl", "ups", "fedex", "inpost",
-        ):
-            return candidate
+    combined = f"{subject}\n{body}"
+
+    # 1. Explicit UK courier sender clues ("Sender: Cotswold Tea Co.", "Sent by: ...", "on behalf of ...")
+    clue_patterns = [
+        re.compile(
+            r"\b(?i:sent\s+by|sender|dispatched\s+by|shipped\s+by|merchant|retailer)\s*[:\-]\s*([A-Z][A-Za-z0-9&'’\-. ]{1,38}?)(?=\s+(?i:is|has|will|using|via|with)\b|[,\n!]|$)",
+        ),
+        re.compile(
+            r"\b(?:on\s+behalf\s+of|brought\s+to\s+you\s+by|parcel\s+sent\s+by)\s+([A-Z][A-Za-z0-9&'’\-. ]{1,38}?)(?=\s+(?:is|has|will|arriving|today|tomorrow|due|was|can|with|via)\b|[.,!\n](?!\w)|$)",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:[Yy]our|[Aa])\s+(?:order|parcel|delivery)\s+(?:from|with)\s+([A-Z][A-Za-z0-9&'’\-. ]{1,36}?)(?=\s+(?:is|has|will|arriving|today|tomorrow|due|was|can)\b|[.,!\n](?!\w)|$)",
+        ),
+        re.compile(
+            r"\b[Yy]our\s+([A-Z][A-Za-z0-9&'’\-]+(?:\s+[A-Z][A-Za-z0-9&'’\-]+){0,2})\s+(?:parcel|order|delivery)\b",
+        ),
+    ]
+    for pat in clue_patterns:
+        for m in pat.finditer(combined):
+            cleaned = _clean_retailer_candidate(m.group(1))
+            if cleaned:
+                return cleaned
 
     # 2. Known UK retailer domain / brand patterns
     for sender_re, text_re, name in _RETAILER_RULES:
