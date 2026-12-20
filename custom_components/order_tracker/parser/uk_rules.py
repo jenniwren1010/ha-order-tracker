@@ -30,6 +30,8 @@ from .models import (
     EmailParseResult,
     RawEmailMessage,
     build_tracking_url,
+    is_bad_tracking_url,
+    normalize_tracking_number,
     summarize_items,
 )
 
@@ -160,6 +162,14 @@ _TRACKING_URL_RE = re.compile(
     r"https?://[^\s\"'<>]*(?:track(?:ing)?|parcel|shipment|delivery-status)[^\s\"'<>]*",
     re.I,
 )
+_ANCHOR_RE = re.compile(
+    r"<a\b[^>]*\bhref\s*=\s*[\"']?(https?://[^\"'\s>]+)[\"']?[^>]*>(.*?)</a>",
+    re.I | re.S,
+)
+_TRACK_ANCHOR_TEXT_RE = re.compile(
+    r"\b(?:track\s*(?:your\s*)?(?:package|parcel|order|item|delivery|shipment)|check\s+status|follow\s+progress)\b",
+    re.I,
+)
 
 # Status detection ordered from strongest/most specific
 _STATUS_RULES: list[tuple[str, re.Pattern[str]]] = [
@@ -167,8 +177,8 @@ _STATUS_RULES: list[tuple[str, re.Pattern[str]]] = [
     (STATUS_DELIVERED, re.compile(r"\b(has\s+been\s+delivered|was\s+delivered|we(?:'ve| have)\s+delivered|parcel\s+delivered|delivered\s+to\s+your|delivered\s+today\s+at)\b", re.I)),
     (STATUS_OUT_FOR_DELIVERY, re.compile(r"\b(out\s+for\s+delivery|due\s+(?:to\s+be\s+delivered\s+)?today|arriving\s+today|will\s+(?:be\s+)?deliver(?:ed)?\s+today|delivering\s+(?:your\s+parcel\s+)?today|be\s+with\s+you\s+today)\b", re.I)),
     (STATUS_DELAYED, re.compile(r"\b(delayed|running\s+late|delivery\s+delay|unable\s+to\s+deliver|rescheduled)\b", re.I)),
-    (STATUS_DISPATCHED, re.compile(r"\b(dispatched|has\s+shipped|on\s+its\s+way|left\s+our\s+warehouse|ready\s+for\s+dispatch)\b", re.I)),
-    (STATUS_IN_TRANSIT, re.compile(r"\b(in\s+transit|at\s+(?:our|the)\s+(?:depot|hub|sorting|mail\s+centre)|received\s+your\s+parcel|we(?:'ve| have)\s+got\s+your\s+parcel|arriving\s+(?:tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d))\b", re.I)),
+    (STATUS_DISPATCHED, re.compile(r"\b(dispatched|has\s+shipped|on\s+its\s+way|left\s+our\s+warehouse|ready\s+for\s+dispatch|posted\s+with|has\s+been\s+posted)\b", re.I)),
+    (STATUS_IN_TRANSIT, re.compile(r"\b(in\s+transit|at\s+(?:our|the)\s+(?:depot|hub|sorting|mail\s+centre)|received\s+your\s+parcel|we(?:'ve| have)\s+got\s+your\s+parcel|with\s+(?:its|the|our)\s+courier|handed\s+(?:over\s+)?to\s+(?:the\s+)?courier|arriving\s+(?:tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d))\b", re.I)),
     (STATUS_ORDERED, re.compile(r"\b(order\s+(?:confirmation|confirmed|placed)|thank\s+you\s+for\s+your\s+order|thanks\s+for\s+your\s+order|order\s+received)\b", re.I)),
 ]
 
@@ -260,9 +270,11 @@ def parse_uk_date(text: str, reference_dt: datetime) -> str | None:
 
     # Prefer dates near explicit delivery cues
     cue_pattern = re.compile(
-        r"(?:arriving|estimated\s+delivery|expected\s+(?:delivery|by|arrival)|"
-        r"due\s+(?:for\s+delivery|by|to\s+arrive)?|deliver(?:ed|y)\s+(?:on|by|date|between)|"
-        r"will\s+arrive|delivery\s+estimated)[:\s]*([^\n.]{3,70})",
+        r"\b(?:arriving|estimated\s+delivery|expected(?:\s+(?:delivery|by|arrival|on))?|"
+        r"delivery\s+is\s+(?:due|expected|estimated|scheduled)|"
+        r"due(?:\s+(?:for\s+delivery|by|to\s+arrive|on))?|"
+        r"deliver(?:ed|y)\s+(?:on|by|date|between)|"
+        r"will\s+arrive|delivery\s+estimated)[:\s]+([^\n.]{3,70})",
         re.I,
     )
     for m in cue_pattern.finditer(text):
@@ -451,14 +463,49 @@ def _extract_order_number(subject: str, body: str) -> str | None:
 
 
 def _extract_tracking_url(text: str, html_body: str, carrier: str | None, tracking_number: str | None) -> str | None:
-    for source in (html_body, text):
-        if not source:
-            continue
-        for m in _TRACKING_URL_RE.finditer(source):
-            url = m.group(0).rstrip(").,;\"'")
-            if "unsubscribe" not in url.lower() and "pixel" not in url.lower():
+    direct_url = build_tracking_url(carrier, tracking_number)
+    norm_trk = normalize_tracking_number(tracking_number)
+
+    anchors: list[tuple[str, str]] = []
+    if html_body:
+        for m in _ANCHOR_RE.finditer(html_body):
+            href = html.unescape(m.group(1)).strip().rstrip(").,;\"'")
+            if is_bad_tracking_url(href):
+                continue
+            label = strip_html_to_text(m.group(2))
+            anchors.append((href, label))
+
+    # 1. If we have a tracking number, prefer an email link that embeds it, else the direct carrier URL
+    if norm_trk:
+        for href, _label in anchors:
+            if norm_trk in href.upper():
+                return href
+        if text:
+            for m in _TRACKING_URL_RE.finditer(text):
+                url = html.unescape(m.group(0)).rstrip(").,;\"'")
+                if not is_bad_tracking_url(url) and norm_trk in url.upper():
+                    return url
+        if direct_url:
+            return direct_url
+
+    # 2. Explicit "Track package" / "Track order" button anchor in HTML
+    for href, label in anchors:
+        if _TRACK_ANCHOR_TEXT_RE.search(label):
+            return href
+
+    # 3. Anchor hrefs matching tracking URL keywords (ignoring <img src> pixels)
+    for href, _label in anchors:
+        if _TRACKING_URL_RE.match(href):
+            return href
+
+    # 4. Plain-text tracking URLs
+    if text:
+        for m in _TRACKING_URL_RE.finditer(text):
+            url = html.unescape(m.group(0)).rstrip(").,;\"'")
+            if not is_bad_tracking_url(url):
                 return url
-    return build_tracking_url(carrier, tracking_number)
+
+    return direct_url
 
 
 def _extract_items(subject: str, body: str) -> list[str]:

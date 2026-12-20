@@ -22,6 +22,7 @@ from .models import (
     EmailParseResult,
     RawEmailMessage,
     build_tracking_url,
+    is_bad_tracking_url,
 )
 from .uk_rules import strip_html_to_text
 
@@ -128,6 +129,8 @@ def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> Email
     tracking_number = str(tracking_number).strip() if tracking_number else None
     tracking_url = payload.get("tracking_url")
     tracking_url = str(tracking_url).strip() if tracking_url else None
+    if tracking_url and is_bad_tracking_url(tracking_url):
+        tracking_url = None
     if not tracking_url and carrier and tracking_number:
         tracking_url = build_tracking_url(carrier, tracking_number)
 

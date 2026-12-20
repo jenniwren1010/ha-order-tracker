@@ -15,6 +15,7 @@ from .const import (
     DEFAULT_AUTO_ARCHIVE_DAYS,
     EXCEPTION_STATUSES,
     FALLBACK_MATCH_DAYS,
+    KNOWN_CARRIERS,
     MAX_EMAIL_HISTORY_PER_ORDER,
     MAX_PROCESSED_IDS,
     STATUS_CANCELLED,
@@ -31,11 +32,14 @@ from .parser.models import (
     Order,
     build_tracking_url,
     coerce_iso_datetime,
+    is_bad_tracking_url,
     normalize_order_number,
     normalize_retailer,
     normalize_tracking_number,
     utc_now_iso,
 )
+
+_CARRIER_NAMES_NORM = {normalize_retailer(c) for c in KNOWN_CARRIERS if c}
 
 
 def _parse_iso_dt(value: str | None) -> datetime | None:
@@ -315,7 +319,14 @@ class OrderStore:
 
         for oid in removed_ids:
             self.orders.pop(oid, None)
-        return len(removed_ids)
+
+        # Clean up any legacy bad tracking URLs (e.g. ad pixels or bare carrier homepages)
+        cleaned_urls = 0
+        for order in self.orders.values():
+            if order.tracking_url and is_bad_tracking_url(order.tracking_url):
+                order.tracking_url = build_tracking_url(order.carrier, order.tracking_number)
+                cleaned_urls += 1
+        return len(removed_ids) + cleaned_urls
 
     def clear_processed_ids(self) -> None:
         """Clear processed email IDs so the next scan re-parses emails cleanly."""
@@ -395,6 +406,13 @@ class OrderStore:
                     continue
                 if normalize_retailer(order.retailer) != norm_retailer:
                     continue
+                existing_trk = normalize_tracking_number(order.tracking_number)
+                # Never fuzzy-merge two parcels that have different tracking numbers
+                if norm_tracking and existing_trk and existing_trk != norm_tracking:
+                    continue
+                # Never fuzzy-merge a tracked courier-only parcel into an untracked courier-only one
+                if norm_tracking and norm_retailer in _CARRIER_NAMES_NORM and not existing_trk:
+                    continue
                 ref_dt = _parse_iso_dt(order.last_email_date or order.updated_at or order.created_at)
                 if ref_dt is None:
                     continue
@@ -405,6 +423,16 @@ class OrderStore:
                 return candidates[0][1]
 
         return None
+
+    def can_split_conflicting_carrier_email(self, order: Order, result: EmailParseResult) -> bool:
+        """Return True if an active courier-only order accidentally merged two different tracking numbers."""
+        if order.archived or order.receipt_confirmed or order.nickname or order.order_number:
+            return False
+        if normalize_retailer(order.retailer) not in _CARRIER_NAMES_NORM:
+            return False
+        existing_trk = normalize_tracking_number(order.tracking_number)
+        incoming_trk = normalize_tracking_number(result.tracking_number)
+        return bool(existing_trk and incoming_trk and existing_trk != incoming_trk)
 
     def upsert_from_parse_result(
         self,
@@ -426,6 +454,12 @@ class OrderStore:
         incoming_dt = _parse_iso_dt(email_iso) or datetime.now(timezone.utc)
         history_list = [email_history_entry] if email_history_entry else []
 
+        clean_tracking_url = (
+            result.tracking_url
+            if result.tracking_url and not is_bad_tracking_url(result.tracking_url)
+            else None
+        )
+
         existing = self._find_matching_order(result, email_id=email_id)
         if existing is None:
             new_order = Order(
@@ -439,7 +473,7 @@ class OrderStore:
                 delivery_window=result.delivery_window,
                 carrier=result.carrier,
                 tracking_number=result.tracking_number,
-                tracking_url=result.tracking_url or build_tracking_url(result.carrier, result.tracking_number),
+                tracking_url=clean_tracking_url or build_tracking_url(result.carrier, result.tracking_number),
                 created_at=email_iso,
                 updated_at=now_iso,
                 delivered_at=email_iso if result.status == STATUS_DELIVERED else None,
@@ -496,8 +530,10 @@ class OrderStore:
         if result.tracking_number and (not existing.tracking_number or incoming_is_newer):
             existing.tracking_number = result.tracking_number
 
-        if result.tracking_url and (not existing.tracking_url or incoming_is_newer):
-            existing.tracking_url = result.tracking_url
+        if existing.tracking_url and is_bad_tracking_url(existing.tracking_url):
+            existing.tracking_url = None
+        if clean_tracking_url and (not existing.tracking_url or incoming_is_newer):
+            existing.tracking_url = clean_tracking_url
         elif not existing.tracking_url and existing.carrier and existing.tracking_number:
             existing.tracking_url = build_tracking_url(existing.carrier, existing.tracking_number)
 

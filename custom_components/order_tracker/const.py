@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "order_tracker"
 NAME = "Order Tracker"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 # Home Assistant storage
 STORAGE_VERSION = 1

@@ -484,3 +484,59 @@ def test_nickname_merge_dismiss_unarchive_and_email_history():
         email_id="e-fake-1",
     )
     assert resurrect is None
+
+
+def test_different_tracking_numbers_never_fuzzy_merge_same_courier():
+    store = OrderStore(_FakeHass())
+    o1, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="Royal Mail",
+            items_summary="Order items",
+            carrier="Royal Mail",
+            tracking_number="AB111111111GB",
+            status=STATUS_DISPATCHED,
+            expected_delivery_date="2026-12-21",
+            source_email_date="2026-12-19T06:00:00+00:00",
+        ),
+        email_id="rm-1",
+    )
+    o2, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="Royal Mail",
+            items_summary="Order items",
+            carrier="Royal Mail",
+            tracking_number="AB222222222GB",
+            status=STATUS_DISPATCHED,
+            expected_delivery_date="2026-12-21",
+            source_email_date="2026-12-19T12:00:00+00:00",
+        ),
+        email_id="rm-2",
+    )
+    assert o1 is not None and o2 is not None
+    assert o1.order_id != o2.order_id
+    assert len(store.orders) == 2
+
+    # Follow-up email with matching tracking number merges into o1
+    o1_upd, _, changed = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="Royal Mail",
+            items_summary="Order items",
+            carrier="Royal Mail",
+            tracking_number="AB111111111GB",
+            status=STATUS_OUT_FOR_DELIVERY,
+            source_email_date="2026-12-21T07:00:00+00:00",
+        ),
+        email_id="rm-1-ofd",
+    )
+    assert o1_upd is not None and o1_upd.order_id == o1.order_id
+    assert o1_upd.status == STATUS_OUT_FOR_DELIVERY
+    assert changed is True
+    assert len(store.orders) == 2
+
+    # Legacy bad tracking URLs are sanitized by deduplicate_orders()
+    o1.tracking_url = "https://www.parcelforce.com/"
+    o2.tracking_url = "https://www.ebayadservices.com/marketingtracking/v1/impression?mkevt=4"
+    cleaned = store.deduplicate_orders()
+    assert cleaned == 2
+    assert o1.tracking_url == "https://www.royalmail.com/track-your-item#/tracking-results/AB111111111GB"
+    assert o2.tracking_url == "https://www.royalmail.com/track-your-item#/tracking-results/AB222222222GB"

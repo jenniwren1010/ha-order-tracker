@@ -9,7 +9,7 @@ from email.utils import parsedate_to_datetime
 import html as _html
 import re
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import uuid
 
 from ..const import (
@@ -46,6 +46,32 @@ def normalize_tracking_number(tracking_number: str | None) -> str:
     if not tracking_number:
         return ""
     return re.sub(r"[\s\-]+", "", tracking_number.strip()).upper()
+
+
+_BAD_TRACKING_URL_RE = re.compile(
+    r"(?:"
+    r"ebayadservices\.com|marketingtracking|/impression\b|"
+    r"doubleclick\.net|google-analytics\.com|googletagmanager\.com|"
+    r"unsubscribe|pixel|beacon|open\.email|mailto:|"
+    r"\.(?:gif|png|jpe?g|svg|webp|ico|css|js)(?:\?|$)"
+    r")",
+    re.I,
+)
+
+
+def is_bad_tracking_url(url: str | None) -> bool:
+    """Return True if a URL is a tracking pixel, ad/analytics link, or bare homepage."""
+    if not url or not isinstance(url, str):
+        return True
+    cleaned = url.strip()
+    if not cleaned.lower().startswith(("http://", "https://")):
+        return True
+    if _BAD_TRACKING_URL_RE.search(cleaned):
+        return True
+    parsed = urlparse(cleaned)
+    if parsed.path.strip("/") == "" and not parsed.query and not parsed.fragment:
+        return True
+    return False
 
 
 def build_tracking_url(carrier: str | None, tracking_number: str | None) -> str | None:

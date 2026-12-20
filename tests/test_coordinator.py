@@ -374,3 +374,59 @@ def test_coordinator_backfill_history_attaches_snippets_without_llm_or_duplicate
     assert len(order.email_history) == 1
     assert order.order_total == "£20.49"
     assert "Anker USB-C Cable" in order.email_history[0]["snippet"]
+
+
+def test_coordinator_backfill_splits_conflicting_carrier_parcels_and_repairs_urls():
+    from custom_components.order_tracker.const import AI_MODE_GEMINI
+    from custom_components.order_tracker.parser import RawEmailMessage
+
+    msg1 = RawEmailMessage(
+        uid="20",
+        message_id="<rm-split-1@example.com>",
+        sender="Royal Mail <no-reply@royalmail.com>",
+        subject="Your Royal Mail parcel is on its way",
+        date="2026-12-19T06:00:00+00:00",
+        text_body="Delivery is due: Monday, 21 December 2026*\nTracking: AB111111111GB",
+        html_body='<a href="https://www.parcelforce.com/">Parcelforce</a>',
+    )
+    msg2 = RawEmailMessage(
+        uid="21",
+        message_id="<rm-split-2@example.com>",
+        sender="Royal Mail <no-reply@royalmail.com>",
+        subject="Your Royal Mail parcel is on its way",
+        date="2026-12-19T12:00:00+00:00",
+        text_body="Delivery is due: Monday, 21 December 2026*\nTracking: AB222222222GB",
+        html_body='<a href="https://www.parcelforce.com/">Parcelforce</a>',
+    )
+
+    async def fail_llm(_url, _payload, _headers):
+        raise AssertionError("LLM must not be called during backfill")
+
+    hass = _FakeHass()
+    entry = _make_entry(options={"ai_mode": AI_MODE_GEMINI, "ai_api_key": "fake-key"})
+    coordinator = OrderTrackerCoordinator(
+        hass, entry, imap_client=_FakeImapClient([msg1, msg2]), http_post=fail_llm
+    )
+
+    # Simulate pre-v1.3.2 bug where both Royal Mail emails were merged into one order with bad URL & no ETA
+    merged_legacy = coordinator.store.add_manual_order(
+        retailer="Royal Mail",
+        items_summary="Order items",
+        status="dispatched",
+        carrier="Royal Mail",
+        tracking_number="AB222222222GB",
+        tracking_url="https://www.parcelforce.com/",
+    )
+    merged_legacy.source_email_ids = [msg1.dedup_key, msg2.dedup_key]
+    coordinator.store.mark_processed(msg1.dedup_key)
+    coordinator.store.mark_processed(msg2.dedup_key)
+
+    run_async(coordinator.async_scan_now(backfill_history=True))
+
+    assert len(coordinator.store.orders) == 2
+    by_trk = {o.tracking_number: o for o in coordinator.store.orders.values()}
+    assert set(by_trk.keys()) == {"AB111111111GB", "AB222222222GB"}
+    for trk, ord_obj in by_trk.items():
+        assert ord_obj.expected_delivery_date == "2026-12-21"
+        assert ord_obj.tracking_url == f"https://www.royalmail.com/track-your-item#/tracking-results/{trk}"
+        assert len(ord_obj.source_email_ids) == 1

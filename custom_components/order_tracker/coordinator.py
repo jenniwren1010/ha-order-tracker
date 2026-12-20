@@ -34,11 +34,18 @@ from .const import (
     MAX_LLM_CALLS_PER_SCAN,
     MAX_LLM_RETRIES,
     STATUS_ORDERED,
+    STATUS_RANK,
 )
 from .imap_client import ImapEmailClient, ImapError, build_client_from_config
 from .parser import parse_email
-from .parser.models import Order, build_email_history_entry, utc_now_iso
-from .store import OrderStore
+from .parser.models import (
+    Order,
+    build_email_history_entry,
+    build_tracking_url,
+    is_bad_tracking_url,
+    utc_now_iso,
+)
+from .store import OrderStore, _merge_email_history
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -225,18 +232,59 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             history_entry = build_email_history_entry(email_msg, result)
 
             if already_processed and backfill_mode:
-                # Attach email history + deterministic order_total to matching existing order only (never create new orders)
-                existing = self.store._find_matching_order(result, email_id=dedup_key) if result is not None else None
-                if existing is None:
-                    for ord_obj in self.store.orders.values():
-                        if dedup_key in ord_obj.source_email_ids:
-                            existing = ord_obj
-                            break
+                # Attach email history + repair deterministic metadata without spending Gemini quota
+                existing = None
+                for ord_obj in self.store.orders.values():
+                    if dedup_key in ord_obj.source_email_ids:
+                        existing = ord_obj
+                        break
+                if existing is None and result is not None:
+                    existing = self.store._find_matching_order(result, email_id=dedup_key)
+
+                if (
+                    existing is not None
+                    and result is not None
+                    and self.store.can_split_conflicting_carrier_email(existing, result)
+                ):
+                    # Un-merge a courier-only parcel whose tracking number differs from the existing order
+                    existing.source_email_ids = [
+                        eid for eid in existing.source_email_ids if eid != dedup_key
+                    ]
+                    existing.email_history = [
+                        e for e in existing.email_history if e.get("email_id") != dedup_key
+                    ]
+                    order, old_status, changed = self.store.upsert_from_parse_result(
+                        result,
+                        email_id=dedup_key,
+                        email_history_entry=history_entry,
+                    )
+                    if order is not None and changed:
+                        status_events.append((order, old_status))
+                    continue
+
                 if existing is not None:
-                    from .store import _merge_email_history
                     existing.email_history = _merge_email_history(existing.email_history, [history_entry])
-                    if result is not None and not existing.order_total and result.order_total:
-                        existing.order_total = result.order_total
+                    if result is not None:
+                        if not existing.order_total and result.order_total:
+                            existing.order_total = result.order_total
+                        if not existing.expected_delivery_date and result.expected_delivery_date:
+                            existing.expected_delivery_date = result.expected_delivery_date
+                        if not existing.delivery_window and result.delivery_window:
+                            existing.delivery_window = result.delivery_window
+                        if not existing.tracking_url or is_bad_tracking_url(existing.tracking_url):
+                            clean_url = (
+                                result.tracking_url
+                                if result.tracking_url and not is_bad_tracking_url(result.tracking_url)
+                                else None
+                            )
+                            existing.tracking_url = clean_url or build_tracking_url(
+                                existing.carrier, existing.tracking_number
+                            )
+                        if (
+                            not existing.archived
+                            and STATUS_RANK.get(result.status, 0) > STATUS_RANK.get(existing.status, 0)
+                        ):
+                            existing.status = result.status
                 continue
 
             if result is not None:

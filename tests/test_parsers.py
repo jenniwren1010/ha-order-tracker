@@ -15,6 +15,7 @@ from custom_components.order_tracker.const import (
     CARRIER_ROYAL_MAIL,
     STATUS_DELIVERED,
     STATUS_DISPATCHED,
+    STATUS_IN_TRANSIT,
     STATUS_ORDERED,
     STATUS_OUT_FOR_DELIVERY,
 )
@@ -461,3 +462,49 @@ def test_royal_mail_sender_clue_and_courier_llm_trigger():
     )
     assert out is not None
     assert llm_called["flag"] is True
+
+
+def test_royal_mail_delivery_is_due_date_and_direct_tracking_url():
+    msg = RawEmailMessage(
+        uid="102",
+        message_id="<rm-due-1@example.com>",
+        sender="Royal Mail <no-reply@royalmail.com>",
+        subject="Your Royal Mail parcel is on its way",
+        date="2026-12-19T08:00:00+00:00",
+        text_body=(
+            "We've received your parcel.\n"
+            "Delivery is due: Monday, 21 December 2026*\n"
+            "Delivery is estimated between: 11:00am and 3:00pm*\n"
+            "Want to track your parcel? AB123456789GB\n"
+        ),
+        html_body='<a href="https://www.parcelforce.com/">Parcelforce</a><p>AB123456789GB</p>',
+    )
+    res = parse_uk_rules(msg)
+    assert res is not None
+    assert res.carrier == CARRIER_ROYAL_MAIL
+    assert res.tracking_number == "AB123456789GB"
+    assert res.expected_delivery_date == "2026-12-21"
+    assert res.delivery_window == "11:00–15:00"
+    assert res.tracking_url == "https://www.royalmail.com/track-your-item#/tracking-results/AB123456789GB"
+
+
+def test_ebay_with_courier_status_and_skips_marketing_tracking_pixel():
+    msg = RawEmailMessage(
+        uid="103",
+        message_id="<ebay-courier-1@example.com>",
+        sender="eBay <ebay@ebay.com>",
+        subject="Your package is now with its courier.",
+        date="2026-12-18T08:00:00+00:00",
+        text_body="Posted with Royal Mail. Order number: 11-22222-33333. Track package.",
+        html_body=(
+            '<img src="https://www.ebayadservices.com/marketingtracking/v1/impression?mkevt=4" />'
+            '<p>Posted with Royal Mail. Order number: 11-22222-33333.</p>'
+            '<a href="https://www.ebay.co.uk/vod/FetchOrderDetails?orderId=11-22222-33333">Track package</a>'
+        ),
+    )
+    res = parse_uk_rules(msg)
+    assert res is not None
+    assert res.retailer == "eBay UK"
+    assert res.carrier == CARRIER_ROYAL_MAIL
+    assert res.status == STATUS_IN_TRANSIT
+    assert res.tracking_url == "https://www.ebay.co.uk/vod/FetchOrderDetails?orderId=11-22222-33333"
