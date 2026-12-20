@@ -42,6 +42,7 @@ Return STRICT JSON ONLY (no markdown fences, no commentary) matching this schema
   "carrier": "Royal Mail" | "Evri" | "DPD" | "Yodel" | "DHL" | "UPS" | "FedEx" | "InPost" | "Amazon Logistics" | "Other" | null,
   "tracking_number": "string or null",
   "tracking_url": "string or null",
+  "order_total": "string like '£24.99' or null",
   "confidence": 0.0 to 1.0
 }
 If the email is a promotional newsletter, marketing email, password reset, bank statement, or otherwise NOT a real shopping order or delivery update, return {"is_order": false}."""
@@ -134,6 +135,9 @@ def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> Email
     except (TypeError, ValueError):
         confidence = 0.75
 
+    order_total = payload.get("order_total")
+    order_total = str(order_total).strip() if order_total else None
+
     return EmailParseResult(
         retailer=retailer,
         items_summary=str(payload.get("items_summary") or "Order items").strip(),
@@ -144,6 +148,7 @@ def _coerce_result(payload: dict[str, Any], email_msg: RawEmailMessage) -> Email
         carrier=carrier,
         tracking_number=tracking_number,
         tracking_url=tracking_url,
+        order_total=order_total,
         source_email_date=email_msg.date,
         confidence=max(0.0, min(1.0, confidence)),
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "order_tracker"
 NAME = "Order Tracker"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 # Home Assistant storage
 STORAGE_VERSION = 1
@@ -12,6 +12,8 @@ STORAGE_KEY = f"{DOMAIN}.orders"
 MAX_PROCESSED_IDS = 5000
 MAX_LLM_CALLS_PER_SCAN = 10
 MAX_LLM_RETRIES = 3
+MAX_EMAIL_HISTORY_PER_ORDER = 20
+MAX_EMAIL_SNIPPET_CHARS = 600
 
 # Events
 EVENT_STATUS_CHANGED = f"{DOMAIN}_status_changed"
@@ -145,6 +147,9 @@ SERVICE_MARK_DELIVERED = "mark_delivered"
 SERVICE_CONFIRM_RECEIVED = "confirm_received"
 SERVICE_CONFIRM_AND_ARCHIVE_BULK = "confirm_and_archive_bulk"
 SERVICE_ARCHIVE_ORDER = "archive_order"
+SERVICE_UNARCHIVE_ORDER = "unarchive_order"
+SERVICE_MERGE_ORDERS = "merge_orders"
+SERVICE_DISMISS_ORDER = "dismiss_order"
 SERVICE_CLEAR_DELIVERED = "clear_delivered"
 
 # Matching window (days) for carrier/retailer updates without order_number

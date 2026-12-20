@@ -299,6 +299,32 @@ def _flatten_json_ld(data: Any) -> list[dict[str, Any]]:
     return objects
 
 
+def _format_schema_price(price: Any, currency: Any = None) -> str | None:
+    if price is None:
+        return None
+    raw = str(price).strip()
+    if not raw:
+        return None
+    m = re.search(r"(\d+(?:,\d{3})*(?:\.\d{1,2})?)", raw)
+    if not m:
+        return None
+    amount = m.group(1)
+    try:
+        formatted = f"{float(amount.replace(',', '')):,.2f}"
+    except ValueError:
+        formatted = amount
+    cur = str(currency or "").strip().upper()
+    if cur == "GBP" or "£" in raw:
+        return f"£{formatted}"
+    if cur == "EUR" or "€" in raw:
+        return f"€{formatted}"
+    if cur == "USD" or "$" in raw:
+        return f"${formatted}"
+    if cur:
+        return f"{cur} {formatted}"
+    return f"£{formatted}"
+
+
 def _extract_from_object(
     obj: dict[str, Any],
     email_msg: RawEmailMessage,
@@ -311,6 +337,7 @@ def _extract_from_object(
 
     retailer: str | None = None
     order_number: str | None = None
+    order_total: str | None = None
     status: str | None = None
     items: list[str] = []
     carrier_raw: str | None = None
@@ -322,6 +349,7 @@ def _extract_from_object(
     if is_order:
         retailer = _extract_name(obj.get("merchant")) or _extract_name(obj.get("seller"))
         order_number = str(obj.get("orderNumber") or "").strip() or None
+        order_total = _format_schema_price(obj.get("price"), obj.get("priceCurrency"))
         status = _map_schema_status(obj.get("orderStatus"))
         items.extend(_extract_item_names(obj))
 
@@ -397,6 +425,7 @@ def _extract_from_object(
         carrier=carrier,
         tracking_number=tracking_number,
         tracking_url=tracking_url,
+        order_total=order_total,
         source_email_date=email_msg.date,
         confidence=confidence,
     )

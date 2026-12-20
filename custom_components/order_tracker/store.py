@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import re
 from typing import Any
 import uuid
 
@@ -14,6 +15,7 @@ from .const import (
     DEFAULT_AUTO_ARCHIVE_DAYS,
     EXCEPTION_STATUSES,
     FALLBACK_MATCH_DAYS,
+    MAX_EMAIL_HISTORY_PER_ORDER,
     MAX_PROCESSED_IDS,
     STATUS_CANCELLED,
     STATUS_DELAYED,
@@ -52,6 +54,37 @@ def _is_generic_items(items_summary: str | None) -> bool:
     if not items_summary:
         return True
     return items_summary.strip().lower() in ("order items", "unknown item", "parcel", "")
+
+
+def _extract_sender_email(sender: str | None) -> str:
+    if not sender:
+        return ""
+    m = re.search(r"<([^>]+)>", sender)
+    addr = m.group(1) if m else sender
+    return addr.strip().lower()
+
+
+def _merge_email_history(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_key: dict[str, dict[str, Any]] = {}
+    for entry in [*existing, *incoming]:
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("email_id") or f"{entry.get('date')}|{entry.get('subject')}")
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = dict(entry)
+        else:
+            merged = dict(prev)
+            for field in ("date", "sender", "subject", "snippet", "detected_status", "extracted_items", "order_total"):
+                val = entry.get(field)
+                if val and (not merged.get(field) or (field == "extracted_items" and _is_generic_items(merged.get(field)))):
+                    merged[field] = val
+            by_key[key] = merged
+    items = sorted(by_key.values(), key=lambda e: str(e.get("date") or ""))
+    return items[-MAX_EMAIL_HISTORY_PER_ORDER:]
 
 
 def resolve_status_transition(
@@ -106,6 +139,10 @@ class OrderStore:
         self.processed_ids: list[str] = []
         self._processed_set: set[str] = set()
         self.retry_counts: dict[str, int] = {}
+        self.dismissed_email_ids: list[str] = []
+        self._dismissed_email_set: set[str] = set()
+        self.dismissed_senders: list[str] = []
+        self._dismissed_sender_set: set[str] = set()
         self.last_scan: str | None = None
         self.last_error: str | None = None
 
@@ -127,6 +164,14 @@ class OrderStore:
             if isinstance(raw_retries, dict)
             else {}
         )
+        self.dismissed_email_ids = [
+            str(i) for i in data.get("dismissed_email_ids", []) if i
+        ][-MAX_PROCESSED_IDS:]
+        self._dismissed_email_set = set(self.dismissed_email_ids)
+        self.dismissed_senders = [
+            str(s).strip().lower() for s in data.get("dismissed_senders", []) if s and str(s).strip()
+        ]
+        self._dismissed_sender_set = set(self.dismissed_senders)
         self.last_scan = data.get("last_scan")
         self.last_error = data.get("last_error")
 
@@ -136,10 +181,23 @@ class OrderStore:
             "orders": [order.to_dict() for order in self.orders.values()],
             "processed_ids": self.processed_ids[-MAX_PROCESSED_IDS:],
             "retry_counts": self.retry_counts,
+            "dismissed_email_ids": self.dismissed_email_ids[-MAX_PROCESSED_IDS:],
+            "dismissed_senders": self.dismissed_senders,
             "last_scan": self.last_scan,
             "last_error": self.last_error,
         }
         await self._store.async_save(payload)
+
+    def is_dismissed_email(self, dedup_key: str) -> bool:
+        """Return True if an email was dismissed by the user as 'Not an order'."""
+        return bool(dedup_key) and dedup_key in self._dismissed_email_set
+
+    def is_dismissed_sender(self, sender: str | None) -> bool:
+        """Return True if a sender was ignored via Dismiss."""
+        if not sender or not self._dismissed_sender_set:
+            return False
+        s_low = sender.lower()
+        return any(pat in s_low for pat in self._dismissed_sender_set)
 
     def is_processed(self, dedup_key: str) -> bool:
         """Return True if an email key has already been processed."""
@@ -161,13 +219,17 @@ class OrderStore:
             return 0
 
         def _merge_pair(target: Order, dup: Order) -> None:
-            # Prefer non-generic item summaries
+            # Prefer non-generic item summaries, preserve nickname & order_total
+            if not target.nickname and dup.nickname:
+                target.nickname = dup.nickname
             if _is_generic_items(target.items_summary) and not _is_generic_items(dup.items_summary):
                 target.items_summary = dup.items_summary
             if (not target.retailer or target.retailer == "Unknown Retailer") and dup.retailer:
                 target.retailer = dup.retailer
             if not target.order_number and dup.order_number:
                 target.order_number = dup.order_number
+            if not target.order_total and dup.order_total:
+                target.order_total = dup.order_total
             if not target.carrier and dup.carrier:
                 target.carrier = dup.carrier
             if not target.tracking_number and dup.tracking_number:
@@ -202,6 +264,8 @@ class OrderStore:
             for eid in dup.source_email_ids:
                 if eid and eid not in target.source_email_ids:
                     target.source_email_ids.append(eid)
+            if dup.email_history:
+                target.email_history = _merge_email_history(target.email_history, dup.email_history)
 
             if dup_dt is not None and (tgt_dt is None or dup_dt > tgt_dt):
                 target.last_email_date = dup.last_email_date
@@ -346,15 +410,21 @@ class OrderStore:
         self,
         result: EmailParseResult,
         email_id: str | None = None,
-    ) -> tuple[Order, str | None, bool]:
+        email_history_entry: dict[str, Any] | None = None,
+    ) -> tuple[Order | None, str | None, bool]:
         """Insert or merge a parsed email result.
 
         Returns `(order, old_status, status_changed)`.
         For newly created orders, `old_status` is `None` and `status_changed` is `True`.
+        Returns `(None, None, False)` if the email was dismissed as 'Not an order'.
         """
+        if email_id and self.is_dismissed_email(email_id):
+            return None, None, False
+
         now_iso = utc_now_iso()
         email_iso = coerce_iso_datetime(result.source_email_date)
         incoming_dt = _parse_iso_dt(email_iso) or datetime.now(timezone.utc)
+        history_list = [email_history_entry] if email_history_entry else []
 
         existing = self._find_matching_order(result, email_id=email_id)
         if existing is None:
@@ -363,6 +433,7 @@ class OrderStore:
                 retailer=result.retailer or "Unknown Retailer",
                 items_summary=result.items_summary or "Order items",
                 order_number=result.order_number,
+                order_total=result.order_total,
                 status=result.status if result.status in ALL_STATUSES else STATUS_ORDERED,
                 expected_delivery_date=result.expected_delivery_date,
                 delivery_window=result.delivery_window,
@@ -374,6 +445,7 @@ class OrderStore:
                 delivered_at=email_iso if result.status == STATUS_DELIVERED else None,
                 archived=False,
                 source_email_ids=[email_id] if email_id else [],
+                email_history=history_list,
                 last_email_date=email_iso,
             )
             self.orders[new_order.order_id] = new_order
@@ -384,6 +456,10 @@ class OrderStore:
         if existing.archived:
             if email_id and email_id not in existing.source_email_ids:
                 existing.source_email_ids.append(email_id)
+            if history_list:
+                existing.email_history = _merge_email_history(existing.email_history, history_list)
+            if not existing.order_total and result.order_total:
+                existing.order_total = result.order_total
             return existing, old_status, False
 
         existing_dt = _parse_iso_dt(existing.last_email_date)
@@ -408,6 +484,9 @@ class OrderStore:
         if not existing.order_number and result.order_number:
             existing.order_number = result.order_number
 
+        if not existing.order_total and result.order_total:
+            existing.order_total = result.order_total
+
         if (not existing.retailer or existing.retailer == "Unknown Retailer") and result.retailer:
             existing.retailer = result.retailer
 
@@ -430,6 +509,9 @@ class OrderStore:
 
         if email_id and email_id not in existing.source_email_ids:
             existing.source_email_ids.append(email_id)
+
+        if history_list:
+            existing.email_history = _merge_email_history(existing.email_history, history_list)
 
         if incoming_is_newer:
             existing.last_email_date = email_iso
@@ -506,6 +588,8 @@ class OrderStore:
         *,
         status: str | None = None,
         items_summary: str | None = None,
+        nickname: str | None = None,
+        order_total: str | None = None,
         expected_delivery_date: str | None = None,
         carrier: str | None = None,
         tracking_url: str | None = None,
@@ -528,6 +612,10 @@ class OrderStore:
                 order.receipt_confirmed_at = None
         if items_summary is not None:
             order.items_summary = items_summary.strip() or order.items_summary
+        if nickname is not None:
+            order.nickname = nickname.strip() or None
+        if order_total is not None:
+            order.order_total = order_total.strip() or None
         if expected_delivery_date is not None:
             order.expected_delivery_date = expected_delivery_date.strip() or None
         if carrier is not None:
@@ -539,6 +627,108 @@ class OrderStore:
 
         order.updated_at = now_iso
         return order, old_status
+
+    def merge_orders(
+        self,
+        source_order_id: str,
+        target_order_id: str,
+    ) -> tuple[Order | None, str | None]:
+        """Manually merge source_order_id into target_order_id and delete source."""
+        if not source_order_id or not target_order_id or source_order_id == target_order_id:
+            return None, None
+        source = self.orders.get(source_order_id)
+        target = self.orders.get(target_order_id)
+        if source is None or target is None:
+            return None, None
+
+        old_status = target.status
+        if not target.nickname and source.nickname:
+            target.nickname = source.nickname
+        if _is_generic_items(target.items_summary) and not _is_generic_items(source.items_summary):
+            target.items_summary = source.items_summary
+        if (not target.retailer or target.retailer == "Unknown Retailer") and source.retailer:
+            target.retailer = source.retailer
+        if not target.order_number and source.order_number:
+            target.order_number = source.order_number
+        if not target.order_total and source.order_total:
+            target.order_total = source.order_total
+        if not target.carrier and source.carrier:
+            target.carrier = source.carrier
+        if not target.tracking_number and source.tracking_number:
+            target.tracking_number = source.tracking_number
+        if not target.tracking_url and source.tracking_url:
+            target.tracking_url = source.tracking_url
+        elif not target.tracking_url and target.carrier and target.tracking_number:
+            target.tracking_url = build_tracking_url(target.carrier, target.tracking_number)
+        if not target.expected_delivery_date and source.expected_delivery_date:
+            target.expected_delivery_date = source.expected_delivery_date
+        if not target.delivery_window and source.delivery_window:
+            target.delivery_window = source.delivery_window
+
+        src_dt = _parse_iso_dt(source.last_email_date or source.updated_at)
+        tgt_dt = _parse_iso_dt(target.last_email_date or target.updated_at)
+        src_newer = tgt_dt is None or (src_dt is not None and src_dt >= tgt_dt)
+        target.status = resolve_status_transition(
+            target.status,
+            source.status,
+            incoming_is_newer=src_newer,
+        )
+        if not target.delivered_at and source.delivered_at:
+            target.delivered_at = source.delivered_at
+        if source.receipt_confirmed:
+            target.receipt_confirmed = True
+            if not target.receipt_confirmed_at and source.receipt_confirmed_at:
+                target.receipt_confirmed_at = source.receipt_confirmed_at
+        for eid in source.source_email_ids:
+            if eid and eid not in target.source_email_ids:
+                target.source_email_ids.append(eid)
+        if source.email_history:
+            target.email_history = _merge_email_history(target.email_history, source.email_history)
+        if src_dt is not None and (tgt_dt is None or src_dt > tgt_dt):
+            target.last_email_date = source.last_email_date
+        target.updated_at = utc_now_iso()
+
+        self.orders.pop(source_order_id, None)
+        return target, old_status
+
+    def dismiss_order(
+        self,
+        order_id: str,
+        *,
+        ignore_sender: bool = False,
+    ) -> Order | None:
+        """Dismiss a false-positive item as 'Not an order' so its emails never re-appear."""
+        order = self.orders.pop(order_id, None)
+        if order is None:
+            return None
+        email_ids = list(order.source_email_ids)
+        for entry in order.email_history:
+            eid = entry.get("email_id")
+            if eid and eid not in email_ids:
+                email_ids.append(str(eid))
+        for eid in email_ids:
+            if eid and eid not in self._dismissed_email_set:
+                self.dismissed_email_ids.append(eid)
+                self._dismissed_email_set.add(eid)
+            self.mark_processed(eid)
+            self.clear_retry(eid)
+
+        if ignore_sender:
+            for entry in order.email_history:
+                addr = _extract_sender_email(entry.get("sender"))
+                if addr and addr not in self._dismissed_sender_set:
+                    self.dismissed_senders.append(addr)
+                    self._dismissed_sender_set.add(addr)
+        return order
+
+    def unarchive_order(self, order_id: str) -> Order | None:
+        """Restore an archived order back to the main list."""
+        order = self.orders.get(order_id)
+        if order is None or not order.archived:
+            return None
+        order.archived = False
+        order.updated_at = utc_now_iso()
+        return order
 
     def confirm_received(
         self,
@@ -638,6 +828,15 @@ class OrderStore:
         )
         return delivered
 
+    def get_archived_orders(self) -> list[Order]:
+        """Return archived orders sorted by receipt_confirmed_at/updated_at descending."""
+        archived = [o for o in self.orders.values() if o.archived]
+        archived.sort(
+            key=lambda o: o.receipt_confirmed_at or o.delivered_at or o.updated_at or "",
+            reverse=True,
+        )
+        return archived
+
     def get_counts_by_status(self) -> dict[str, int]:
         """Return counts of non-archived orders grouped by status."""
         counts: dict[str, int] = {status: 0 for status in ALL_STATUSES}
@@ -653,6 +852,7 @@ class OrderStore:
             "active": [o.to_dict() for o in self.get_active_orders()],
             "arriving_today": [o.to_dict() for o in self.get_arriving_today(today=today)],
             "delivered_recent": [o.to_dict() for o in self.get_delivered_recent()],
+            "archived": [o.to_dict() for o in self.get_archived_orders()],
             "counts_by_status": self.get_counts_by_status(),
             "last_scan": self.last_scan,
             "last_error": self.last_error,

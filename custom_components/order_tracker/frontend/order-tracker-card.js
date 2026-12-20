@@ -1,7 +1,8 @@
 /**
- * Home Assistant Local Order Tracker Card
- * Zero-dependency ES module custom Lovelace card with sort, filter,
- * and mandatory user receipt confirmation before archiving.
+ * Home Assistant Local Order Tracker Card (v1.3.0)
+ * Zero-dependency ES module custom Lovelace cards:
+ * - custom:order-tracker-card (full tracker: search, sort, filter, detail view, email history, nicknames, merge, dismiss, archived tab)
+ * - custom:order-tracker-summary-card (next 3 upcoming arrivals + click-through native top-layer pop-up)
  */
 
 const STATUS_META = {
@@ -24,6 +25,12 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function getDisplayTitle(order) {
+  const nick = (order?.nickname || "").trim();
+  if (nick) return nick;
+  return order?.items_summary || "Order items";
 }
 
 function parseLocalDate(isoDate) {
@@ -51,6 +58,15 @@ function getDaysDiff(order, referenceToday) {
 
 function formatDayMonth(dt) {
   return `${dt.getDate()} ${MONTHS[dt.getMonth()]}`;
+}
+
+function formatDateTimeUk(isoString) {
+  if (!isoString) return "";
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) return String(isoString);
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return `${dt.getDate()} ${MONTHS[dt.getMonth()]} ${dt.getFullYear()}, ${hh}:${mm}`;
 }
 
 function formatEta(order, referenceToday) {
@@ -107,9 +123,11 @@ class OrderTrackerCard extends HTMLElement {
       entity: "sensor.order_tracker_active",
       delivered_entity: "sensor.order_tracker_delivered_recent",
       arriving_entity: "sensor.order_tracker_arriving_today",
+      archived_entity: "sensor.order_tracker_archived",
       compact: false,
     };
     this._activeTab = "active";
+    this._searchQuery = "";
     this._filterStatus = "all";
     this._filterCompany = "all";
     this._filterDue = "all";
@@ -117,6 +135,13 @@ class OrderTrackerCard extends HTMLElement {
     this._showAddForm = false;
     this._isRefreshing = false;
     this._confirmingBulk = false;
+    this._selectedOrderId = null;
+    this._detailNicknameDraft = "";
+    this._detailMergeTargetId = "";
+    this._confirmingMerge = false;
+    this._confirmingDismiss = false;
+    this._dismissIgnoreSender = false;
+    this._detailNotice = "";
     this._formDraft = {
       retailer: "",
       items_summary: "",
@@ -150,6 +175,7 @@ class OrderTrackerCard extends HTMLElement {
       entity: config.entity || "sensor.order_tracker_active",
       delivered_entity: config.delivered_entity || "sensor.order_tracker_delivered_recent",
       arriving_entity: config.arriving_entity || "sensor.order_tracker_arriving_today",
+      archived_entity: config.archived_entity || "sensor.order_tracker_archived",
       compact: Boolean(config.compact),
     };
     this._lastRenderSignature = "";
@@ -191,7 +217,13 @@ class OrderTrackerCard extends HTMLElement {
     return Array.isArray(list) ? list : [];
   }
 
-  _getAllOrders() {
+  _getArchivedOrders() {
+    const st = this._getEntityState(this._config.archived_entity);
+    const list = st?.attributes?.orders;
+    return Array.isArray(list) ? list : [];
+  }
+
+  _getAllNonArchivedOrders() {
     const seen = new Set();
     const combined = [];
     for (const order of [...this._getActiveOrders(), ...this._getDeliveredOrders()]) {
@@ -202,6 +234,15 @@ class OrderTrackerCard extends HTMLElement {
       combined.push(order);
     }
     return combined;
+  }
+
+  _findOrderById(orderId) {
+    if (!orderId) return null;
+    for (const list of [this._getActiveOrders(), this._getDeliveredOrders(), this._getArchivedOrders()]) {
+      const found = list.find((o) => o && o.order_id === orderId);
+      if (found) return found;
+    }
+    return null;
   }
 
   _getArrivingOrders() {
@@ -229,13 +270,39 @@ class OrderTrackerCard extends HTMLElement {
   }
 
   _getTabBaseOrders() {
-    if (this._activeTab === "all") return this._getAllOrders();
+    if (this._activeTab === "all") return this._getAllNonArchivedOrders();
     if (this._activeTab === "delivered") return this._getDeliveredOrders();
     if (this._activeTab === "arriving") return this._getArrivingSoonOrders();
+    if (this._activeTab === "archived") return this._getArchivedOrders();
     return this._getActiveOrders();
   }
 
+  _matchesSearch(order, queryLow) {
+    if (!queryLow) return true;
+    const hayParts = [
+      order.retailer,
+      order.nickname,
+      order.items_summary,
+      order.order_number,
+      order.order_total,
+      order.carrier,
+      order.tracking_number,
+      order.status,
+    ];
+    if (Array.isArray(order.email_history)) {
+      for (const h of order.email_history) {
+        if (!h) continue;
+        hayParts.push(h.subject, h.sender, h.snippet);
+      }
+    }
+    return hayParts.some((part) => part && String(part).toLowerCase().includes(queryLow));
+  }
+
   _matchesFilters(order, today) {
+    const queryLow = this._searchQuery.trim().toLowerCase();
+    if (queryLow && !this._matchesSearch(order, queryLow)) {
+      return false;
+    }
     if (this._filterStatus !== "all" && order.status !== this._filterStatus) {
       return false;
     }
@@ -283,11 +350,7 @@ class OrderTrackerCard extends HTMLElement {
     if (this._sortBy === "eta_desc") {
       copy.sort(cmpEtaDesc);
     } else if (this._sortBy === "company_asc") {
-      copy.sort(
-        (a, b) =>
-          (a.retailer || "").localeCompare(b.retailer || "") ||
-          cmpEtaAsc(a, b)
-      );
+      copy.sort((a, b) => (a.retailer || "").localeCompare(b.retailer || "") || cmpEtaAsc(a, b));
     } else if (this._sortBy === "status") {
       copy.sort((a, b) => {
         const ra = STATUS_META[a.status]?.rank ?? 99;
@@ -315,7 +378,11 @@ class OrderTrackerCard extends HTMLElement {
 
   _getCompanyOptions() {
     const companies = new Set();
-    for (const order of this._getAllOrders()) {
+    const pool =
+      this._activeTab === "archived"
+        ? this._getArchivedOrders()
+        : this._getAllNonArchivedOrders();
+    for (const order of pool) {
       if (order.retailer) companies.add(String(order.retailer));
     }
     return Array.from(companies).sort((a, b) => a.localeCompare(b));
@@ -323,6 +390,7 @@ class OrderTrackerCard extends HTMLElement {
 
   _hasActiveFilters() {
     return (
+      Boolean(this._searchQuery.trim()) ||
       this._filterStatus !== "all" ||
       this._filterCompany !== "all" ||
       this._filterDue !== "all"
@@ -333,16 +401,24 @@ class OrderTrackerCard extends HTMLElement {
     const activeSt = this._getEntityState(this._config.entity);
     const delivSt = this._getEntityState(this._config.delivered_entity);
     const arrSt = this._getEntityState(this._config.arriving_entity);
+    const archSt = this._getEntityState(this._config.archived_entity);
     return JSON.stringify({
       a: activeSt?.attributes || null,
       d: delivSt?.attributes || null,
       r: arrSt?.attributes || null,
+      ar: archSt?.attributes || null,
       t: this._activeTab,
+      q: this._searchQuery,
       fs: this._filterStatus,
       fc: this._filterCompany,
       fd: this._filterDue,
       sb: this._sortBy,
       cb: this._confirmingBulk,
+      sel: this._selectedOrderId,
+      cm: this._confirmingMerge,
+      cd: this._confirmingDismiss,
+      dis: this._dismissIgnoreSender,
+      dn: this._detailNotice,
       f: this._showAddForm,
       c: this._config,
     });
@@ -364,6 +440,29 @@ class OrderTrackerCard extends HTMLElement {
         this._render();
       }, 450);
     }
+  }
+
+  _openOrderDetail(orderId) {
+    const order = this._findOrderById(orderId);
+    if (!order) return;
+    this._selectedOrderId = orderId;
+    this._detailNicknameDraft = order.nickname || "";
+    this._detailMergeTargetId = "";
+    this._confirmingMerge = false;
+    this._confirmingDismiss = false;
+    this._dismissIgnoreSender = false;
+    this._detailNotice = "";
+    this._lastRenderSignature = "";
+    this._render();
+  }
+
+  _closeOrderDetail() {
+    this._selectedOrderId = null;
+    this._confirmingMerge = false;
+    this._confirmingDismiss = false;
+    this._detailNotice = "";
+    this._lastRenderSignature = "";
+    this._render();
   }
 
   async _handleAddSubmit(event) {
@@ -416,6 +515,7 @@ class OrderTrackerCard extends HTMLElement {
     if (toggleAddBtn) {
       toggleAddBtn.addEventListener("click", () => {
         this._showAddForm = !this._showAddForm;
+        this._selectedOrderId = null;
         this._formError = "";
         this._lastRenderSignature = "";
         this._render();
@@ -446,9 +546,160 @@ class OrderTrackerCard extends HTMLElement {
       }
     }
 
+    // Detail view bindings
+    const backBtn = root.querySelector('[data-action="detail-back"]');
+    if (backBtn) {
+      backBtn.addEventListener("click", () => this._closeOrderDetail());
+    }
+
+    const nickForm = root.querySelector("#nickname-form");
+    if (nickForm) {
+      const nickInput = nickForm.querySelector('input[name="nickname"]');
+      if (nickInput) {
+        nickInput.addEventListener("input", (e) => {
+          this._detailNicknameDraft = e.target.value;
+        });
+      }
+      nickForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!this._selectedOrderId) return;
+        await this._callService("update_order", {
+          order_id: this._selectedOrderId,
+          nickname: this._detailNicknameDraft.trim(),
+        });
+        this._detailNotice = this._detailNicknameDraft.trim() ? "Nickname saved." : "Nickname cleared.";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const mergeSelect = root.querySelector("#merge-target-select");
+    if (mergeSelect) {
+      mergeSelect.addEventListener("change", (e) => {
+        this._detailMergeTargetId = e.target.value || "";
+        this._confirmingMerge = false;
+      });
+    }
+
+    const mergeStartBtn = root.querySelector('[data-action="merge-start"]');
+    if (mergeStartBtn) {
+      mergeStartBtn.addEventListener("click", () => {
+        if (!this._detailMergeTargetId) {
+          this._detailNotice = "Pick a target order first.";
+          this._lastRenderSignature = "";
+          this._render();
+          return;
+        }
+        this._confirmingMerge = true;
+        this._detailNotice = "";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const mergeCancelBtn = root.querySelector('[data-action="merge-cancel"]');
+    if (mergeCancelBtn) {
+      mergeCancelBtn.addEventListener("click", () => {
+        this._confirmingMerge = false;
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const mergeConfirmBtn = root.querySelector('[data-action="merge-confirm"]');
+    if (mergeConfirmBtn) {
+      mergeConfirmBtn.addEventListener("click", async () => {
+        const srcId = this._selectedOrderId;
+        const tgtId = this._detailMergeTargetId;
+        if (!srcId || !tgtId || srcId === tgtId) return;
+        await this._callService("merge_orders", {
+          source_order_id: srcId,
+          target_order_id: tgtId,
+        });
+        this._selectedOrderId = tgtId;
+        const merged = this._findOrderById(tgtId);
+        this._detailNicknameDraft = merged?.nickname || "";
+        this._detailMergeTargetId = "";
+        this._confirmingMerge = false;
+        this._detailNotice = "Merged into this order.";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const dismissStartBtn = root.querySelector('[data-action="dismiss-start"]');
+    if (dismissStartBtn) {
+      dismissStartBtn.addEventListener("click", () => {
+        this._confirmingDismiss = true;
+        this._detailNotice = "";
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const dismissCancelBtn = root.querySelector('[data-action="dismiss-cancel"]');
+    if (dismissCancelBtn) {
+      dismissCancelBtn.addEventListener("click", () => {
+        this._confirmingDismiss = false;
+        this._dismissIgnoreSender = false;
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const dismissIgnoreChk = root.querySelector("#dismiss-ignore-sender");
+    if (dismissIgnoreChk) {
+      dismissIgnoreChk.addEventListener("change", (e) => {
+        this._dismissIgnoreSender = Boolean(e.target.checked);
+      });
+    }
+
+    const dismissConfirmBtn = root.querySelector('[data-action="dismiss-confirm"]');
+    if (dismissConfirmBtn) {
+      dismissConfirmBtn.addEventListener("click", async () => {
+        const oid = this._selectedOrderId;
+        if (!oid) return;
+        await this._callService("dismiss_order", {
+          order_id: oid,
+          ignore_sender: this._dismissIgnoreSender,
+        });
+        this._closeOrderDetail();
+      });
+    }
+
+    // Tabs & Search/Filter bindings
     for (const tabBtn of root.querySelectorAll("[data-tab]")) {
       tabBtn.addEventListener("click", () => {
         this._activeTab = tabBtn.getAttribute("data-tab") || "active";
+        this._confirmingBulk = false;
+        this._lastRenderSignature = "";
+        this._render();
+      });
+    }
+
+    const searchInput = root.querySelector("#order-search");
+    if (searchInput) {
+      searchInput.addEventListener("input", (e) => {
+        const pos = e.target.selectionStart;
+        this._searchQuery = e.target.value;
+        this._confirmingBulk = false;
+        this._lastRenderSignature = "";
+        this._render();
+        const nextInput = this.shadowRoot.querySelector("#order-search");
+        if (nextInput) {
+          nextInput.focus();
+          if (typeof pos === "number") {
+            nextInput.setSelectionRange(pos, pos);
+          }
+        }
+      });
+    }
+
+    const clearSearchBtn = root.querySelector('[data-action="clear-search"]');
+    if (clearSearchBtn) {
+      clearSearchBtn.addEventListener("click", () => {
+        this._searchQuery = "";
+        this._confirmingBulk = false;
         this._lastRenderSignature = "";
         this._render();
       });
@@ -458,6 +709,7 @@ class OrderTrackerCard extends HTMLElement {
     if (filterStatus) {
       filterStatus.addEventListener("change", (e) => {
         this._filterStatus = e.target.value || "all";
+        this._confirmingBulk = false;
         this._lastRenderSignature = "";
         this._render();
       });
@@ -467,6 +719,7 @@ class OrderTrackerCard extends HTMLElement {
     if (filterCompany) {
       filterCompany.addEventListener("change", (e) => {
         this._filterCompany = e.target.value || "all";
+        this._confirmingBulk = false;
         this._lastRenderSignature = "";
         this._render();
       });
@@ -476,6 +729,7 @@ class OrderTrackerCard extends HTMLElement {
     if (filterDue) {
       filterDue.addEventListener("change", (e) => {
         this._filterDue = e.target.value || "all";
+        this._confirmingBulk = false;
         this._lastRenderSignature = "";
         this._render();
       });
@@ -493,6 +747,7 @@ class OrderTrackerCard extends HTMLElement {
     const clearFiltersBtn = root.querySelector('[data-action="clear-filters"]');
     if (clearFiltersBtn) {
       clearFiltersBtn.addEventListener("click", () => {
+        this._searchQuery = "";
         this._filterStatus = "all";
         this._filterCompany = "all";
         this._filterDue = "all";
@@ -533,6 +788,13 @@ class OrderTrackerCard extends HTMLElement {
       });
     }
 
+    for (const btn of root.querySelectorAll('[data-action="open-detail"]')) {
+      btn.addEventListener("click", () => {
+        const orderId = btn.getAttribute("data-order-id");
+        if (orderId) this._openOrderDetail(orderId);
+      });
+    }
+
     for (const btn of root.querySelectorAll('[data-action="confirm-received"]')) {
       btn.addEventListener("click", async () => {
         const orderId = btn.getAttribute("data-order-id");
@@ -547,6 +809,18 @@ class OrderTrackerCard extends HTMLElement {
         const orderId = btn.getAttribute("data-order-id");
         if (orderId) {
           await this._callService("archive_order", { order_id: orderId });
+          if (this._selectedOrderId === orderId) {
+            this._closeOrderDetail();
+          }
+        }
+      });
+    }
+
+    for (const btn of root.querySelectorAll('[data-action="unarchive"]')) {
+      btn.addEventListener("click", async () => {
+        const orderId = btn.getAttribute("data-order-id");
+        if (orderId) {
+          await this._callService("unarchive_order", { order_id: orderId });
         }
       });
     }
@@ -565,14 +839,19 @@ class OrderTrackerCard extends HTMLElement {
     const meta = STATUS_META[order.status] || STATUS_META.ordered;
     const eta = formatEta(order, today);
     const trackUrl = safeHref(order.tracking_url);
+    const displayTitle = getDisplayTitle(order);
+    const hasNickname = Boolean((order.nickname || "").trim());
+    const emailCount = Array.isArray(order.email_history) ? order.email_history.length : 0;
+
     const secondaryParts = [];
     if (order.carrier) secondaryParts.push(order.carrier);
     if (order.order_number) secondaryParts.push(`#${order.order_number}`);
     if (order.delivery_window) secondaryParts.push(order.delivery_window);
     const secondaryText = secondaryParts.join(" · ");
 
+    const isArchived = order.archived === true;
     const isConfirmed = order.receipt_confirmed === true;
-    const isCourierDeliveredUnconfirmed = order.status === "delivered" && !isConfirmed;
+    const isCourierDeliveredUnconfirmed = order.status === "delivered" && !isConfirmed && !isArchived;
     const etaClasses = [
       "eta-badge",
       eta.isOverdue ? "eta-overdue" : "",
@@ -584,10 +863,10 @@ class OrderTrackerCard extends HTMLElement {
     return `
       <li class="order-row ${this._config.compact ? "compact" : ""}" data-order-id="${escapeHtml(order.order_id)}">
         <div class="order-main">
-          <div class="order-primary">
+          <button type="button" class="row-title-btn" data-action="open-detail" data-order-id="${escapeHtml(order.order_id)}" aria-label="View details for ${escapeHtml(order.retailer)} ${escapeHtml(displayTitle)}">
             <span class="retailer">${escapeHtml(order.retailer)}</span>
-            <span class="items" title="${escapeHtml(order.items_summary)}">${escapeHtml(order.items_summary)}</span>
-          </div>
+            <span class="items ${hasNickname ? "is-nickname" : ""}" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
+          </button>
           <div class="order-secondary">
             ${secondaryText ? `<span class="meta-text">${escapeHtml(secondaryText)}</span>` : ""}
           </div>
@@ -595,7 +874,7 @@ class OrderTrackerCard extends HTMLElement {
             <span class="status-pill" style="--pill-color: ${meta.color};">${escapeHtml(meta.label)}</span>
             <span class="${etaClasses}">${escapeHtml(eta.text)}</span>
             ${
-              isConfirmed
+              isConfirmed && !isArchived
                 ? `<span class="confirm-badge confirmed" aria-label="Receipt confirmed">✓ Confirmed</span>`
                 : isCourierDeliveredUnconfirmed
                   ? `<span class="confirm-badge awaiting">Awaiting confirmation</span>`
@@ -604,6 +883,9 @@ class OrderTrackerCard extends HTMLElement {
           </div>
         </div>
         <div class="order-actions">
+          <button type="button" class="action-btn detail-btn" data-action="open-detail" data-order-id="${escapeHtml(order.order_id)}" aria-label="Details and email history for ${escapeHtml(order.retailer)}">
+            <span>Details${emailCount > 0 ? ` (${emailCount})` : ""}</span>
+          </button>
           ${
             trackUrl
               ? `<button type="button" class="action-btn track-btn" data-action="track" data-url="${escapeHtml(trackUrl)}" aria-label="Track ${escapeHtml(order.retailer)} order">
@@ -613,26 +895,179 @@ class OrderTrackerCard extends HTMLElement {
               : ""
           }
           ${
-            isConfirmed
-              ? `<button type="button" class="action-btn archive-btn" data-action="archive" data-order-id="${escapeHtml(order.order_id)}" aria-label="Archive ${escapeHtml(order.retailer)} order" title="Archive confirmed order">
-                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3,3H21V7H3V3M4,8H20V21H4V8M9.5,11A0.5,0.5 0 0,0 9,11.5V13H15V11.5A0.5,0.5 0 0,0 14.5,11H9.5Z"/></svg>
-                  <span>Archive</span>
+            isArchived
+              ? `<button type="button" class="action-btn archive-btn" data-action="unarchive" data-order-id="${escapeHtml(order.order_id)}" aria-label="Unarchive ${escapeHtml(order.retailer)} order">
+                  <span>Unarchive</span>
                 </button>`
-              : `<button type="button" class="action-btn received-btn" role="checkbox" aria-checked="false" data-action="confirm-received" data-order-id="${escapeHtml(order.order_id)}" aria-label="Confirm ${escapeHtml(order.retailer)} order received" title="Tick when you have received this order">
-                  <span class="checkbox-box" aria-hidden="true"></span>
-                  <span>Received</span>
-                </button>`
+              : isConfirmed
+                ? `<button type="button" class="action-btn archive-btn" data-action="archive" data-order-id="${escapeHtml(order.order_id)}" aria-label="Archive ${escapeHtml(order.retailer)} order" title="Archive confirmed order">
+                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3,3H21V7H3V3M4,8H20V21H4V8M9.5,11A0.5,0.5 0 0,0 9,11.5V13H15V11.5A0.5,0.5 0 0,0 14.5,11H9.5Z"/></svg>
+                    <span>Archive</span>
+                  </button>`
+                : `<button type="button" class="action-btn received-btn" role="checkbox" aria-checked="false" data-action="confirm-received" data-order-id="${escapeHtml(order.order_id)}" aria-label="Confirm ${escapeHtml(order.retailer)} order received" title="Tick when you have received this order">
+                    <span class="checkbox-box" aria-hidden="true"></span>
+                    <span>Received</span>
+                  </button>`
           }
         </div>
       </li>
     `;
   }
 
+  _renderDetailView(order, today) {
+    const meta = STATUS_META[order.status] || STATUS_META.ordered;
+    const eta = formatEta(order, today);
+    const trackUrl = safeHref(order.tracking_url);
+    const displayTitle = getDisplayTitle(order);
+    const history = Array.isArray(order.email_history) ? [...order.email_history] : [];
+    history.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+
+    const mergeCandidates = this._getAllNonArchivedOrders()
+      .filter((o) => o && o.order_id && o.order_id !== order.order_id)
+      .sort((a, b) => (a.retailer || "").localeCompare(b.retailer || ""));
+
+    const mergeOptionsHtml = mergeCandidates
+      .map((o) => {
+        const label = `${o.retailer} — ${getDisplayTitle(o)}${o.order_number ? ` (#${o.order_number})` : ""}`;
+        const truncated = label.length > 72 ? `${label.slice(0, 69)}...` : label;
+        return `<option value="${escapeHtml(o.order_id)}" ${this._detailMergeTargetId === o.order_id ? "selected" : ""}>${escapeHtml(truncated)}</option>`;
+      })
+      .join("");
+
+    const historyHtml = history.length
+      ? history
+          .map((entry) => {
+            const stMeta = entry.detected_status ? STATUS_META[entry.detected_status] : null;
+            return `
+              <div class="email-card">
+                <div class="email-card-head">
+                  <span class="email-date">${escapeHtml(formatDateTimeUk(entry.date))}</span>
+                  <div class="email-tags">
+                    ${stMeta ? `<span class="status-pill" style="--pill-color: ${stMeta.color};">${escapeHtml(stMeta.label)}</span>` : ""}
+                    ${entry.order_total ? `<span class="total-pill">${escapeHtml(entry.order_total)}</span>` : ""}
+                  </div>
+                </div>
+                <div class="email-subject">${escapeHtml(entry.subject || "(No subject)")}</div>
+                <div class="email-sender">From: ${escapeHtml(entry.sender || "Unknown sender")}</div>
+                ${
+                  entry.snippet
+                    ? `<pre class="email-snippet">${escapeHtml(entry.snippet)}</pre>`
+                    : `<div class="email-empty-snippet">No text preview captured for this email.</div>`
+                }
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="detail-empty">No email history saved yet for this order. Run a scan with "Backfill email history" enabled to attach previews from your mailbox.</div>`;
+
+    return `
+      <div class="detail-view">
+        <div class="detail-topbar">
+          <button type="button" class="hdr-btn" data-action="detail-back" aria-label="Back to orders list">← Back to list</button>
+          <div class="detail-top-actions">
+            ${
+              trackUrl
+                ? `<button type="button" class="action-btn track-btn" data-action="track" data-url="${escapeHtml(trackUrl)}">Track</button>`
+                : ""
+            }
+            ${
+              order.archived
+                ? `<button type="button" class="action-btn archive-btn" data-action="unarchive" data-order-id="${escapeHtml(order.order_id)}">Unarchive</button>`
+                : order.receipt_confirmed
+                  ? `<button type="button" class="action-btn archive-btn" data-action="archive" data-order-id="${escapeHtml(order.order_id)}">Archive</button>`
+                  : `<button type="button" class="action-btn received-btn" role="checkbox" aria-checked="false" data-action="confirm-received" data-order-id="${escapeHtml(order.order_id)}"><span class="checkbox-box" aria-hidden="true"></span><span>Received</span></button>`
+            }
+          </div>
+        </div>
+
+        <div class="detail-summary">
+          <div class="detail-heading">
+            <span class="detail-retailer">${escapeHtml(order.retailer)}</span>
+            <span class="detail-title">${escapeHtml(displayTitle)}</span>
+          </div>
+          <div class="order-badges">
+            <span class="status-pill" style="--pill-color: ${meta.color};">${escapeHtml(meta.label)}</span>
+            <span class="eta-badge ${eta.isOverdue ? "eta-overdue" : eta.isToday ? "eta-today" : ""}">${escapeHtml(eta.text)}</span>
+            ${order.order_total ? `<span class="total-pill">Total: ${escapeHtml(order.order_total)}</span>` : ""}
+            ${order.receipt_confirmed ? `<span class="confirm-badge confirmed">✓ Confirmed</span>` : ""}
+            ${order.archived ? `<span class="chip">Archived</span>` : ""}
+          </div>
+          <div class="detail-meta-grid">
+            <div><strong>Original item:</strong> ${escapeHtml(order.items_summary || "Order items")}</div>
+            ${order.order_number ? `<div><strong>Order #:</strong> ${escapeHtml(order.order_number)}</div>` : ""}
+            ${order.carrier ? `<div><strong>Carrier:</strong> ${escapeHtml(order.carrier)}</div>` : ""}
+            ${order.tracking_number ? `<div><strong>Tracking #:</strong> ${escapeHtml(order.tracking_number)}</div>` : ""}
+            ${order.delivery_window ? `<div><strong>Delivery slot:</strong> ${escapeHtml(order.delivery_window)}</div>` : ""}
+            <div class="detail-id"><strong>Order ID:</strong> <code>${escapeHtml(order.order_id)}</code></div>
+          </div>
+        </div>
+
+        ${this._detailNotice ? `<div class="detail-notice" role="status">${escapeHtml(this._detailNotice)}</div>` : ""}
+
+        <div class="detail-section">
+          <h3>Friendly Nickname</h3>
+          <form id="nickname-form" class="inline-row">
+            <input type="text" name="nickname" placeholder="e.g. Mum's birthday gift (leave blank to use item name)" value="${escapeHtml(this._detailNicknameDraft)}" aria-label="Friendly nickname" />
+            <button type="submit" class="hdr-btn primary">Save</button>
+          </form>
+        </div>
+
+        ${
+          !order.archived && mergeCandidates.length > 0
+            ? `
+          <div class="detail-section">
+            <h3>Merge into Another Order</h3>
+            <div class="inline-row">
+              <select id="merge-target-select" aria-label="Choose target order to merge into">
+                <option value="">Choose an existing order…</option>
+                ${mergeOptionsHtml}
+              </select>
+              ${
+                this._confirmingMerge
+                  ? `<button type="button" class="hdr-btn" data-action="merge-cancel">Cancel</button>
+                     <button type="button" class="hdr-btn primary" data-action="merge-confirm">Confirm Merge</button>`
+                  : `<button type="button" class="hdr-btn" data-action="merge-start">Merge</button>`
+              }
+            </div>
+          </div>
+        `
+            : ""
+        }
+
+        <div class="detail-section danger-section">
+          <h3>Not an Order?</h3>
+          ${
+            this._confirmingDismiss
+              ? `
+            <div class="dismiss-confirm-box">
+              <label class="inline-check">
+                <input type="checkbox" id="dismiss-ignore-sender" ${this._dismissIgnoreSender ? "checked" : ""} />
+                Also ignore future emails from this sender
+              </label>
+              <div class="inline-row">
+                <button type="button" class="hdr-btn" data-action="dismiss-cancel">Cancel</button>
+                <button type="button" class="hdr-btn danger-btn" data-action="dismiss-confirm">Yes, dismiss permanently</button>
+              </div>
+            </div>
+          `
+              : `<button type="button" class="hdr-btn danger-outline" data-action="dismiss-start">Dismiss as "Not an order"</button>`
+          }
+        </div>
+
+        <div class="detail-section">
+          <h3>Email History (${history.length})</h3>
+          <div class="email-history-list">${historyHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
   _render() {
-    const allOrders = this._getAllOrders();
+    const allOrders = this._getAllNonArchivedOrders();
     const activeOrders = this._getActiveOrders();
     const arrivingToday = this._getArrivingOrders();
     const deliveredOrders = this._getDeliveredOrders();
+    const archivedOrders = this._getArchivedOrders();
     const arrivingSoon = this._getArrivingSoonOrders();
     const filteredOrders = this._getFilteredOrders();
     const companyOptions = this._getCompanyOptions();
@@ -647,15 +1082,21 @@ class OrderTrackerCard extends HTMLElement {
     const orderedCount = activeOrders.filter((o) => o.status === "ordered").length;
     const unconfirmedDeliveredCount = deliveredOrders.filter((o) => o.receipt_confirmed !== true).length;
 
+    const selectedOrder = this._selectedOrderId ? this._findOrderById(this._selectedOrderId) : null;
+    if (this._selectedOrderId && !selectedOrder) {
+      this._selectedOrderId = null;
+    }
+
     const hasFilters = this._hasActiveFilters();
     const emptyMessages = {
       all: "No orders to show right now.",
       active: "No active orders right now. You're all caught up.",
       arriving: "No parcels arriving in the next couple of days.",
       delivered: "No recently delivered orders to show.",
+      archived: "No archived orders yet.",
     };
     const emptyText = hasFilters
-      ? "No orders match your current filters."
+      ? "No orders match your current search or filters."
       : emptyMessages[this._activeTab] || emptyMessages.active;
 
     const statusOptions = Object.entries(STATUS_META)
@@ -672,6 +1113,10 @@ class OrderTrackerCard extends HTMLElement {
       )
       .join("");
 
+    if (this._filterCompany !== "all" && !companyOptions.includes(this._filterCompany)) {
+      this._filterCompany = "all";
+    }
+
     const companyOptionHtml = companyOptions
       .map(
         (company) =>
@@ -679,10 +1124,7 @@ class OrderTrackerCard extends HTMLElement {
       )
       .join("");
 
-    // Reset stale company filter if selected retailer disappeared
-    if (this._filterCompany !== "all" && !companyOptions.includes(this._filterCompany)) {
-      this._filterCompany = "all";
-    }
+    const showBulkArchive = this._activeTab !== "archived" && filteredOrders.length > 0;
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -746,10 +1188,6 @@ class OrderTrackerCard extends HTMLElement {
           background: color-mix(in srgb, var(--warning-color, #f57c00) 15%, transparent);
           color: var(--warning-color, #f57c00);
         }
-        .chip.overdue {
-          background: color-mix(in srgb, var(--error-color, #d32f2f) 15%, transparent);
-          color: var(--error-color, #d32f2f);
-        }
         .header-actions {
           display: flex;
           align-items: center;
@@ -780,6 +1218,7 @@ class OrderTrackerCard extends HTMLElement {
           border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.14));
           background: var(--card-background-color, #ffffff);
           color: var(--primary-text-color, #212121);
+          white-space: nowrap;
         }
         .hdr-btn:hover {
           background: var(--secondary-background-color, rgba(0, 0, 0, 0.06));
@@ -791,6 +1230,18 @@ class OrderTrackerCard extends HTMLElement {
         }
         .hdr-btn.primary:hover {
           opacity: 0.92;
+        }
+        .hdr-btn.danger-outline {
+          color: var(--error-color, #d32f2f);
+          border-color: color-mix(in srgb, var(--error-color, #d32f2f) 40%, transparent);
+        }
+        .hdr-btn.danger-outline:hover {
+          background: color-mix(in srgb, var(--error-color, #d32f2f) 10%, transparent);
+        }
+        .hdr-btn.danger-btn {
+          background: var(--error-color, #d32f2f);
+          border-color: var(--error-color, #d32f2f);
+          color: #ffffff;
         }
         .icon-only {
           padding: 6px;
@@ -869,8 +1320,8 @@ class OrderTrackerCard extends HTMLElement {
           overflow-x: auto;
         }
         .tab-btn {
-          padding: 8px 12px;
-          font-size: 0.84rem;
+          padding: 8px 11px;
+          font-size: 0.82rem;
           font-weight: 600;
           color: var(--secondary-text-color, #616161);
           border-bottom: 2px solid transparent;
@@ -884,6 +1335,31 @@ class OrderTrackerCard extends HTMLElement {
         .tab-btn[aria-selected="true"] {
           color: var(--primary-color, #03a9f4);
           border-bottom-color: var(--primary-color, #03a9f4);
+        }
+        .search-bar {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          margin-bottom: 8px;
+          padding: 6px 10px;
+          border-radius: 9px;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
+          background: var(--card-background-color, #ffffff);
+        }
+        .search-bar input {
+          flex: 1 1 auto;
+          min-width: 0;
+          border: none;
+          background: transparent;
+          color: var(--primary-text-color, #212121);
+          font-size: 0.86rem;
+          font-family: inherit;
+          outline: none;
+        }
+        .search-clear {
+          font-size: 0.8rem;
+          padding: 2px 6px;
+          color: var(--secondary-text-color, #616161);
         }
         .controls-bar {
           display: grid;
@@ -988,11 +1464,19 @@ class OrderTrackerCard extends HTMLElement {
           flex-direction: column;
           gap: 4px;
         }
-        .order-primary {
+        .row-title-btn {
           display: flex;
           align-items: baseline;
           gap: 8px;
           min-width: 0;
+          max-width: 100%;
+          padding: 0;
+          text-align: left;
+          border-radius: 4px;
+        }
+        .row-title-btn:hover .retailer,
+        .row-title-btn:hover .items {
+          color: var(--primary-color, #03a9f4);
         }
         .retailer {
           font-weight: 700;
@@ -1008,6 +1492,9 @@ class OrderTrackerCard extends HTMLElement {
           text-overflow: ellipsis;
           white-space: nowrap;
           min-width: 0;
+        }
+        .items.is-nickname {
+          font-weight: 600;
         }
         .order-secondary {
           display: flex;
@@ -1059,6 +1546,15 @@ class OrderTrackerCard extends HTMLElement {
           background: color-mix(in srgb, var(--error-color, #d32f2f) 14%, transparent);
           font-weight: 700;
         }
+        .total-pill {
+          font-size: 0.72rem;
+          font-weight: 700;
+          padding: 2px 8px;
+          border-radius: 6px;
+          color: var(--primary-text-color, #212121);
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.08));
+          white-space: nowrap;
+        }
         .confirm-badge {
           font-size: 0.7rem;
           font-weight: 700;
@@ -1081,28 +1577,29 @@ class OrderTrackerCard extends HTMLElement {
           align-items: center;
           gap: 6px;
           flex-shrink: 0;
+          flex-wrap: wrap;
         }
         .action-btn {
           display: inline-flex;
           align-items: center;
           gap: 5px;
-          padding: 6px 10px;
-          font-size: 0.78rem;
+          padding: 6px 9px;
+          font-size: 0.76rem;
           font-weight: 600;
           border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
           color: var(--primary-text-color, #212121);
           background: var(--card-background-color, #ffffff);
-          min-height: 34px;
+          min-height: 32px;
           white-space: nowrap;
+        }
+        .detail-btn:hover {
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.06));
         }
         .track-btn {
           color: var(--primary-color, #03a9f4);
         }
         .track-btn:hover {
           background: color-mix(in srgb, var(--primary-color, #03a9f4) 10%, transparent);
-        }
-        .received-btn {
-          color: var(--primary-text-color, #212121);
         }
         .received-btn:hover {
           color: var(--success-color, #2e7d32);
@@ -1131,9 +1628,192 @@ class OrderTrackerCard extends HTMLElement {
           color: var(--secondary-text-color, #616161);
           font-size: 0.9rem;
         }
+
+        /* Detail Panel */
+        .detail-view {
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .detail-topbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .detail-top-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .detail-summary {
+          padding: 12px;
+          border-radius: 10px;
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.04));
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.1));
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .detail-heading {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+        .detail-retailer {
+          font-size: 0.82rem;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.03em;
+          color: var(--secondary-text-color, #616161);
+        }
+        .detail-title {
+          font-size: 1.08rem;
+          font-weight: 700;
+          color: var(--primary-text-color, #212121);
+          word-break: break-word;
+        }
+        .detail-meta-grid {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 6px 12px;
+          font-size: 0.82rem;
+          color: var(--secondary-text-color, #616161);
+        }
+        .detail-meta-grid strong {
+          color: var(--primary-text-color, #212121);
+        }
+        .detail-id {
+          grid-column: 1 / -1;
+          font-size: 0.75rem;
+          word-break: break-all;
+        }
+        .detail-notice {
+          padding: 8px 12px;
+          border-radius: 8px;
+          font-size: 0.82rem;
+          font-weight: 600;
+          color: var(--primary-color, #03a9f4);
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 12%, transparent);
+        }
+        .detail-section {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .detail-section h3 {
+          margin: 0;
+          font-size: 0.82rem;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.03em;
+          color: var(--secondary-text-color, #616161);
+        }
+        .inline-row {
+          display: flex;
+          gap: 8px;
+          align-items: center;
+          flex-wrap: wrap;
+        }
+        .inline-row input,
+        .inline-row select {
+          flex: 1 1 200px;
+          min-width: 0;
+          padding: 7px 10px;
+          border-radius: 7px;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.2));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          font-size: 0.85rem;
+          font-family: inherit;
+        }
+        .dismiss-confirm-box {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px;
+          border-radius: 8px;
+          border: 1px solid color-mix(in srgb, var(--error-color, #d32f2f) 35%, transparent);
+          background: color-mix(in srgb, var(--error-color, #d32f2f) 7%, transparent);
+        }
+        .inline-check {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 0.84rem;
+          cursor: pointer;
+        }
+        .email-history-list {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .email-card {
+          padding: 10px 12px;
+          border-radius: 9px;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.14));
+          background: var(--card-background-color, #ffffff);
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .email-card-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .email-date {
+          font-size: 0.74rem;
+          font-weight: 600;
+          color: var(--secondary-text-color, #616161);
+        }
+        .email-tags {
+          display: flex;
+          gap: 6px;
+          align-items: center;
+          flex-wrap: wrap;
+        }
+        .email-subject {
+          font-size: 0.88rem;
+          font-weight: 700;
+          color: var(--primary-text-color, #212121);
+          word-break: break-word;
+        }
+        .email-sender {
+          font-size: 0.76rem;
+          color: var(--secondary-text-color, #616161);
+          word-break: break-word;
+        }
+        .email-snippet {
+          margin: 6px 0 0;
+          padding: 8px 10px;
+          border-radius: 6px;
+          background: var(--secondary-background-color, rgba(0, 0, 0, 0.04));
+          color: var(--primary-text-color, #212121);
+          font-family: inherit;
+          font-size: 0.8rem;
+          line-height: 1.4;
+          white-space: pre-wrap;
+          word-break: break-word;
+          max-height: 200px;
+          overflow-y: auto;
+        }
+        .email-empty-snippet,
+        .detail-empty {
+          font-size: 0.82rem;
+          color: var(--secondary-text-color, #616161);
+          padding: 6px 0;
+        }
         @media (max-width: 640px) {
           .controls-bar {
             grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
+          .detail-meta-grid {
+            grid-template-columns: 1fr;
           }
         }
         @media (max-width: 520px) {
@@ -1148,7 +1828,7 @@ class OrderTrackerCard extends HTMLElement {
             flex-direction: column;
             gap: 8px;
           }
-          .order-primary {
+          .row-title-btn {
             flex-wrap: wrap;
             gap: 4px;
           }
@@ -1161,7 +1841,6 @@ class OrderTrackerCard extends HTMLElement {
           .order-actions {
             width: 100%;
             justify-content: flex-end;
-            flex-wrap: wrap;
           }
         }
       </style>
@@ -1197,118 +1876,137 @@ class OrderTrackerCard extends HTMLElement {
         }
 
         ${
-          this._showAddForm
-            ? `
-          <form id="add-order-form" class="add-form" novalidate>
-            <div class="field">
-              <label for="ot-retailer">Retailer *</label>
-              <input id="ot-retailer" name="retailer" type="text" placeholder="e.g. John Lewis" value="${escapeHtml(this._formDraft.retailer)}" required />
-            </div>
-            <div class="field">
-              <label for="ot-items">Item summary *</label>
-              <input id="ot-items" name="items_summary" type="text" placeholder="e.g. Toaster + 1 more" value="${escapeHtml(this._formDraft.items_summary)}" required />
-            </div>
-            <div class="field">
-              <label for="ot-status">Status</label>
-              <select id="ot-status" name="status">${statusOptions}</select>
-            </div>
-            <div class="field">
-              <label for="ot-eta">Expected date</label>
-              <input id="ot-eta" name="expected_delivery_date" type="date" value="${escapeHtml(this._formDraft.expected_delivery_date)}" />
-            </div>
-            <div class="field">
-              <label for="ot-carrier">Carrier</label>
-              <input id="ot-carrier" name="carrier" type="text" placeholder="e.g. DPD, Royal Mail" value="${escapeHtml(this._formDraft.carrier)}" />
-            </div>
-            <div class="field">
-              <label for="ot-url">Tracking URL</label>
-              <input id="ot-url" name="tracking_url" type="url" placeholder="https://..." value="${escapeHtml(this._formDraft.tracking_url)}" />
-            </div>
-            ${this._formError ? `<div class="form-error" role="alert">${escapeHtml(this._formError)}</div>` : ""}
-            <div class="form-actions">
-              <button type="button" class="hdr-btn" data-action="cancel-add">Cancel</button>
-              <button type="submit" class="hdr-btn primary">Save Order</button>
-            </div>
-          </form>
-        `
-            : ""
-        }
-
-        <div class="tabs" role="tablist" aria-label="Order filter tabs">
-          <button type="button" class="tab-btn" role="tab" data-tab="all" aria-selected="${this._activeTab === "all" ? "true" : "false"}">
-            All (${allOrders.length})
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="active" aria-selected="${this._activeTab === "active" ? "true" : "false"}">
-            Active (${activeOrders.length})
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="arriving" aria-selected="${this._activeTab === "arriving" ? "true" : "false"}">
-            Arriving Soon (${arrivingSoon.length})
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="delivered" aria-selected="${this._activeTab === "delivered" ? "true" : "false"}">
-            Delivered (${deliveredOrders.length})
-          </button>
-        </div>
-
-        <div class="controls-bar" role="region" aria-label="Sort and filter orders">
-          <div class="control-group">
-            <label for="filter-status">Status</label>
-            <select id="filter-status">
-              <option value="all" ${this._filterStatus === "all" ? "selected" : ""}>All statuses</option>
-              ${filterStatusOptions}
-            </select>
-          </div>
-          <div class="control-group">
-            <label for="filter-company">Company</label>
-            <select id="filter-company">
-              <option value="all" ${this._filterCompany === "all" ? "selected" : ""}>All companies</option>
-              ${companyOptionHtml}
-            </select>
-          </div>
-          <div class="control-group">
-            <label for="filter-due">Due date</label>
-            <select id="filter-due">
-              <option value="all" ${this._filterDue === "all" ? "selected" : ""}>Any date</option>
-              <option value="overdue" ${this._filterDue === "overdue" ? "selected" : ""}>Overdue</option>
-              <option value="today" ${this._filterDue === "today" ? "selected" : ""}>Today</option>
-              <option value="next_3" ${this._filterDue === "next_3" ? "selected" : ""}>Next 3 days</option>
-              <option value="this_week" ${this._filterDue === "this_week" ? "selected" : ""}>This week</option>
-              <option value="tbc" ${this._filterDue === "tbc" ? "selected" : ""}>ETA TBC</option>
-            </select>
-          </div>
-          <div class="control-group">
-            <label for="sort-by">Sort by</label>
-            <select id="sort-by">
-              <option value="eta_asc" ${this._sortBy === "eta_asc" ? "selected" : ""}>Due date (soonest)</option>
-              <option value="eta_desc" ${this._sortBy === "eta_desc" ? "selected" : ""}>Due date (latest)</option>
-              <option value="company_asc" ${this._sortBy === "company_asc" ? "selected" : ""}>Company (A–Z)</option>
-              <option value="status" ${this._sortBy === "status" ? "selected" : ""}>Status (stage)</option>
-              <option value="updated_desc" ${this._sortBy === "updated_desc" ? "selected" : ""}>Recently updated</option>
-            </select>
-          </div>
+          selectedOrder
+            ? this._renderDetailView(selectedOrder, today)
+            : `
           ${
-            hasFilters || filteredOrders.length > 0
-              ? `<div class="controls-footer">
-                  <span>Showing ${filteredOrders.length} order${filteredOrders.length === 1 ? "" : "s"}</span>
-                  <div class="footer-right">
-                    ${hasFilters ? `<button type="button" class="clear-link" data-action="clear-filters">Clear filters</button>` : ""}
-                    ${
-                      filteredOrders.length > 0
-                        ? this._confirmingBulk
-                          ? `<button type="button" class="bulk-btn" data-action="bulk-cancel">Cancel</button>
-                             <button type="button" class="bulk-btn confirm-danger" data-action="bulk-confirm">Confirm: Archive ${filteredOrders.length} order${filteredOrders.length === 1 ? "" : "s"}?</button>`
-                          : `<button type="button" class="bulk-btn" data-action="bulk-start" title="Mark all currently shown orders as received and archive them">Confirm &amp; Archive all (${filteredOrders.length})</button>`
-                        : ""
-                    }
-                  </div>
-                </div>`
+            this._showAddForm
+              ? `
+            <form id="add-order-form" class="add-form" novalidate>
+              <div class="field">
+                <label for="ot-retailer">Retailer *</label>
+                <input id="ot-retailer" name="retailer" type="text" placeholder="e.g. John Lewis" value="${escapeHtml(this._formDraft.retailer)}" required />
+              </div>
+              <div class="field">
+                <label for="ot-items">Item summary *</label>
+                <input id="ot-items" name="items_summary" type="text" placeholder="e.g. Toaster + 1 more" value="${escapeHtml(this._formDraft.items_summary)}" required />
+              </div>
+              <div class="field">
+                <label for="ot-status">Status</label>
+                <select id="ot-status" name="status">${statusOptions}</select>
+              </div>
+              <div class="field">
+                <label for="ot-eta">Expected date</label>
+                <input id="ot-eta" name="expected_delivery_date" type="date" value="${escapeHtml(this._formDraft.expected_delivery_date)}" />
+              </div>
+              <div class="field">
+                <label for="ot-carrier">Carrier</label>
+                <input id="ot-carrier" name="carrier" type="text" placeholder="e.g. DPD, Royal Mail" value="${escapeHtml(this._formDraft.carrier)}" />
+              </div>
+              <div class="field">
+                <label for="ot-url">Tracking URL</label>
+                <input id="ot-url" name="tracking_url" type="url" placeholder="https://..." value="${escapeHtml(this._formDraft.tracking_url)}" />
+              </div>
+              ${this._formError ? `<div class="form-error" role="alert">${escapeHtml(this._formError)}</div>` : ""}
+              <div class="form-actions">
+                <button type="button" class="hdr-btn" data-action="cancel-add">Cancel</button>
+                <button type="submit" class="hdr-btn primary">Save Order</button>
+              </div>
+            </form>
+          `
               : ""
           }
-        </div>
 
-        ${
-          filteredOrders.length
-            ? `<ul class="order-list">${filteredOrders.map((o) => this._renderOrderRow(o, today)).join("")}</ul>`
-            : `<div class="empty-state">${escapeHtml(emptyText)}</div>`
+          <div class="tabs" role="tablist" aria-label="Order filter tabs">
+            <button type="button" class="tab-btn" role="tab" data-tab="all" aria-selected="${this._activeTab === "all" ? "true" : "false"}">
+              All (${allOrders.length})
+            </button>
+            <button type="button" class="tab-btn" role="tab" data-tab="active" aria-selected="${this._activeTab === "active" ? "true" : "false"}">
+              Active (${activeOrders.length})
+            </button>
+            <button type="button" class="tab-btn" role="tab" data-tab="arriving" aria-selected="${this._activeTab === "arriving" ? "true" : "false"}">
+              Arriving Soon (${arrivingSoon.length})
+            </button>
+            <button type="button" class="tab-btn" role="tab" data-tab="delivered" aria-selected="${this._activeTab === "delivered" ? "true" : "false"}">
+              Delivered (${deliveredOrders.length})
+            </button>
+            <button type="button" class="tab-btn" role="tab" data-tab="archived" aria-selected="${this._activeTab === "archived" ? "true" : "false"}">
+              Archived (${archivedOrders.length})
+            </button>
+          </div>
+
+          <div class="search-bar">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z"/></svg>
+            <input id="order-search" type="search" placeholder="Search nickname, shop, item, order #, or email…" value="${escapeHtml(this._searchQuery)}" aria-label="Search orders" />
+            ${
+              this._searchQuery
+                ? `<button type="button" class="search-clear" data-action="clear-search" aria-label="Clear search">✕</button>`
+                : ""
+            }
+          </div>
+
+          <div class="controls-bar" role="region" aria-label="Sort and filter orders">
+            <div class="control-group">
+              <label for="filter-status">Status</label>
+              <select id="filter-status">
+                <option value="all" ${this._filterStatus === "all" ? "selected" : ""}>All statuses</option>
+                ${filterStatusOptions}
+              </select>
+            </div>
+            <div class="control-group">
+              <label for="filter-company">Company</label>
+              <select id="filter-company">
+                <option value="all" ${this._filterCompany === "all" ? "selected" : ""}>All companies</option>
+                ${companyOptionHtml}
+              </select>
+            </div>
+            <div class="control-group">
+              <label for="filter-due">Due date</label>
+              <select id="filter-due">
+                <option value="all" ${this._filterDue === "all" ? "selected" : ""}>Any date</option>
+                <option value="overdue" ${this._filterDue === "overdue" ? "selected" : ""}>Overdue</option>
+                <option value="today" ${this._filterDue === "today" ? "selected" : ""}>Today</option>
+                <option value="next_3" ${this._filterDue === "next_3" ? "selected" : ""}>Next 3 days</option>
+                <option value="this_week" ${this._filterDue === "this_week" ? "selected" : ""}>This week</option>
+                <option value="tbc" ${this._filterDue === "tbc" ? "selected" : ""}>ETA TBC</option>
+              </select>
+            </div>
+            <div class="control-group">
+              <label for="sort-by">Sort by</label>
+              <select id="sort-by">
+                <option value="eta_asc" ${this._sortBy === "eta_asc" ? "selected" : ""}>Due date (soonest)</option>
+                <option value="eta_desc" ${this._sortBy === "eta_desc" ? "selected" : ""}>Due date (latest)</option>
+                <option value="company_asc" ${this._sortBy === "company_asc" ? "selected" : ""}>Company (A–Z)</option>
+                <option value="status" ${this._sortBy === "status" ? "selected" : ""}>Status (stage)</option>
+                <option value="updated_desc" ${this._sortBy === "updated_desc" ? "selected" : ""}>Recently updated</option>
+              </select>
+            </div>
+            ${
+              hasFilters || showBulkArchive
+                ? `<div class="controls-footer">
+                    <span>Showing ${filteredOrders.length} order${filteredOrders.length === 1 ? "" : "s"}</span>
+                    <div class="footer-right">
+                      ${hasFilters ? `<button type="button" class="clear-link" data-action="clear-filters">Clear filters</button>` : ""}
+                      ${
+                        showBulkArchive
+                          ? this._confirmingBulk
+                            ? `<button type="button" class="bulk-btn" data-action="bulk-cancel">Cancel</button>
+                               <button type="button" class="bulk-btn confirm-danger" data-action="bulk-confirm">Confirm: Archive ${filteredOrders.length} order${filteredOrders.length === 1 ? "" : "s"}?</button>`
+                            : `<button type="button" class="bulk-btn" data-action="bulk-start" title="Mark all currently shown orders as received and archive them">Confirm &amp; Archive all (${filteredOrders.length})</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          ${
+            filteredOrders.length
+              ? `<ul class="order-list">${filteredOrders.map((o) => this._renderOrderRow(o, today)).join("")}</ul>`
+              : `<div class="empty-state">${escapeHtml(emptyText)}</div>`
+          }
+        `
         }
       </ha-card>
     `;
@@ -1421,6 +2119,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
       entity: "sensor.order_tracker_active",
       delivered_entity: "sensor.order_tracker_delivered_recent",
       arriving_entity: "sensor.order_tracker_arriving_today",
+      archived_entity: "sensor.order_tracker_archived",
       max_items: 3,
       navigation_path: "",
     };
@@ -1452,6 +2151,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
       entity: config.entity || "sensor.order_tracker_active",
       delivered_entity: config.delivered_entity || "sensor.order_tracker_delivered_recent",
       arriving_entity: config.arriving_entity || "sensor.order_tracker_arriving_today",
+      archived_entity: config.archived_entity || "sensor.order_tracker_archived",
       max_items: Number.isFinite(maxItems) && maxItems >= 1 ? Math.min(10, Math.round(maxItems)) : 3,
       navigation_path: typeof config.navigation_path === "string" ? config.navigation_path.trim() : "",
     };
@@ -1461,6 +2161,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
         entity: this._config.entity,
         delivered_entity: this._config.delivered_entity,
         arriving_entity: this._config.arriving_entity,
+        archived_entity: this._config.archived_entity,
         compact: false,
       });
     }
@@ -1541,20 +2242,11 @@ class OrderTrackerSummaryCard extends HTMLElement {
       }
     }
 
-    upcoming.sort(
-      (a, b) => a.diff - b.diff || (a.order.retailer || "").localeCompare(b.order.retailer || "")
-    );
+    upcoming.sort((a, b) => a.diff - b.diff || (a.order.retailer || "").localeCompare(b.order.retailer || ""));
     tbc.sort((a, b) => (a.retailer || "").localeCompare(b.retailer || ""));
-    // Most recent overdue first if we ever need fallback items
-    overdue.sort(
-      (a, b) => b.diff - a.diff || (a.order.retailer || "").localeCompare(b.order.retailer || "")
-    );
+    overdue.sort((a, b) => b.diff - a.diff || (a.order.retailer || "").localeCompare(b.order.retailer || ""));
 
-    const prioritized = [
-      ...upcoming.map((x) => x.order),
-      ...tbc,
-      ...overdue.map((x) => x.order),
-    ];
+    const prioritized = [...upcoming.map((x) => x.order), ...tbc, ...overdue.map((x) => x.order)];
     return prioritized.slice(0, this._config.max_items);
   }
 
@@ -1573,10 +2265,12 @@ class OrderTrackerSummaryCard extends HTMLElement {
     const activeSt = this._getEntityState(this._config.entity);
     const delivSt = this._getEntityState(this._config.delivered_entity);
     const arrSt = this._getEntityState(this._config.arriving_entity);
+    const archSt = this._getEntityState(this._config.archived_entity);
     return JSON.stringify({
       a: activeSt?.attributes || null,
       d: delivSt?.attributes || null,
       r: arrSt?.attributes || null,
+      ar: archSt?.attributes || null,
       c: this._config,
     });
   }
@@ -1599,6 +2293,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
         entity: this._config.entity,
         delivered_entity: this._config.delivered_entity,
         arriving_entity: this._config.arriving_entity,
+        archived_entity: this._config.archived_entity,
         compact: false,
       });
     }
@@ -1625,7 +2320,6 @@ class OrderTrackerSummaryCard extends HTMLElement {
   }
 
   _render() {
-    // Keep any currently open modal live across state refreshes without tearing it down
     if (this._isOpen && this._dialogEl && this._dialogEl.open) {
       this._updateSummaryContent();
       return;
@@ -1822,7 +2516,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
           outline-offset: 2px;
         }
         dialog.ot-modal {
-          width: min(860px, calc(100vw - 24px));
+          width: min(900px, calc(100vw - 24px));
           max-height: calc(100vh - 32px);
           padding: 0;
           border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
@@ -1930,6 +2624,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
       .map((order) => {
         const meta = STATUS_META[order.status] || STATUS_META.ordered;
         const eta = formatEta(order, today);
+        const displayTitle = getDisplayTitle(order);
         const etaClasses = [
           "eta-badge",
           eta.isOverdue ? "eta-overdue" : "",
@@ -1943,7 +2638,7 @@ class OrderTrackerSummaryCard extends HTMLElement {
             <div class="sum-row-main">
               <div class="sum-line">
                 <span class="retailer">${escapeHtml(order.retailer)}</span>
-                <span class="items" title="${escapeHtml(order.items_summary)}">${escapeHtml(order.items_summary)}</span>
+                <span class="items" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
               </div>
               <div class="sum-meta">
                 <span class="status-pill" style="--pill-color: ${meta.color};">${escapeHtml(meta.label)}</span>
@@ -2129,7 +2824,7 @@ if (!window.customCards.some((card) => card.type === "order-tracker-card")) {
   window.customCards.push({
     type: "order-tracker-card",
     name: "Order Tracker Card",
-    description: "Displays UK shopping orders with sort/filter controls and receipt confirmation before archiving.",
+    description: "Displays UK shopping orders with search, sort/filter, email history, nicknames, merge/dismiss, and archived history.",
     preview: true,
   });
 }
@@ -2137,7 +2832,7 @@ if (!window.customCards.some((card) => card.type === "order-tracker-summary-card
   window.customCards.push({
     type: "order-tracker-summary-card",
     name: "Order Tracker Summary Card",
-    description: "Shows the next 3 expected arrivals and opens the full Order Tracker pop-up screen when clicked.",
+    description: "Shows the next 3 upcoming arrivals and opens the full Order Tracker pop-up screen when clicked.",
     preview: true,
   });
 }

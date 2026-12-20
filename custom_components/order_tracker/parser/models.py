@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
 from email.utils import parsedate_to_datetime
+import html as _html
 import re
 from typing import Any
 from urllib.parse import quote
@@ -14,6 +15,7 @@ import uuid
 from ..const import (
     ALL_STATUSES,
     CARRIER_TRACKING_URLS,
+    MAX_EMAIL_SNIPPET_CHARS,
     STATUS_ORDERED,
 )
 
@@ -275,6 +277,7 @@ class EmailParseResult:
     carrier: str | None = None
     tracking_number: str | None = None
     tracking_url: str | None = None
+    order_total: str | None = None
     source_email_date: str = field(default_factory=utc_now_iso)
     confidence: float = 0.5
 
@@ -297,7 +300,9 @@ class Order:
     order_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     retailer: str = "Unknown Retailer"
     items_summary: str = "Order items"
+    nickname: str | None = None
     order_number: str | None = None
+    order_total: str | None = None
     status: str = STATUS_ORDERED
     expected_delivery_date: str | None = None  # YYYY-MM-DD
     delivery_window: str | None = None
@@ -311,6 +316,7 @@ class Order:
     receipt_confirmed_at: str | None = None
     archived: bool = False
     source_email_ids: list[str] = field(default_factory=list)
+    email_history: list[dict[str, Any]] = field(default_factory=list)
     last_email_date: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -327,7 +333,9 @@ class Order:
             order_id=str(data.get("order_id") or uuid.uuid4()),
             retailer=str(data.get("retailer") or "Unknown Retailer"),
             items_summary=str(data.get("items_summary") or "Order items"),
+            nickname=(str(data["nickname"]).strip() or None) if data.get("nickname") else None,
             order_number=data.get("order_number") or None,
+            order_total=(str(data["order_total"]).strip() or None) if data.get("order_total") else None,
             status=status,
             expected_delivery_date=data.get("expected_delivery_date") or None,
             delivery_window=data.get("delivery_window") or None,
@@ -341,5 +349,44 @@ class Order:
             receipt_confirmed_at=data.get("receipt_confirmed_at") or None,
             archived=bool(data.get("archived", False)),
             source_email_ids=list(data.get("source_email_ids") or []),
+            email_history=[
+                dict(e) for e in (data.get("email_history") or []) if isinstance(e, dict)
+            ],
             last_email_date=data.get("last_email_date") or None,
         )
+
+
+def build_email_snippet(email_msg: RawEmailMessage, max_chars: int = MAX_EMAIL_SNIPPET_CHARS) -> str:
+    """Create a clean, readable plain-text snippet of an email for Order Details."""
+    if email_msg.text_body:
+        text = email_msg.text_body
+    elif email_msg.html_body:
+        text = re.sub(r"<(script|style|head)[^>]*>.*?</\1>", " ", email_msg.html_body, flags=re.I | re.S)
+        text = re.sub(r"<(br|p|div|tr|li|h[1-6])[^>]*>", "\n", text, flags=re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = _html.unescape(text)
+    else:
+        text = ""
+    text = re.sub(r"https?://\S{90,}", "[link]", text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    if len(text) > max_chars:
+        text = text[:max_chars].rsplit(" ", 1)[0].rstrip() + "..."
+    return text
+
+
+def build_email_history_entry(
+    email_msg: RawEmailMessage,
+    result: EmailParseResult | None,
+) -> dict[str, Any]:
+    """Build a compact persistent history entry for an email linked to an order."""
+    return {
+        "email_id": email_msg.dedup_key,
+        "date": email_msg.date,
+        "sender": (email_msg.sender or "").strip()[:160],
+        "subject": (email_msg.subject or "").strip()[:200],
+        "snippet": build_email_snippet(email_msg),
+        "detected_status": result.status if result else None,
+        "extracted_items": result.items_summary if result else None,
+        "order_total": result.order_total if result else None,
+    }

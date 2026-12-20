@@ -9,8 +9,9 @@ A self-hosted, **read-only** Home Assistant 2026.x custom integration and zero-d
   2. **UK retailer & courier rules** (built-in regexes, date parsing, DPD/courier time slots, auto tracking links).
   3. **Optional AI fallback** (**Google Gemini API** or **local Ollama**, disabled by default until you turn it on in Options).
 - Deduplicates and merges updates (*Ordered → Dispatched → In Transit → Out for Delivery → Delivered*) into one tidy entry per parcel.
-- **Sort & filter controls** right on the dashboard card (filter by **Status**, **Company**, and **Due Date**; sort by due date, company, status stage, or recently updated).
-- **Mandatory receipt confirmation:** courier "Delivered" emails never archive an order automatically — you tick **Received** first, and only confirmed orders can be archived (manually or via the auto-archive timer).
+- **Search, sort & filter controls** right on the dashboard card (instant search across nicknames, shops, items, and email snippets; filter by **Status**, **Company**, and **Due Date**; sort by due date, company, status stage, or recently updated).
+- **Order Details & Full Email History:** click any order to inspect every linked email's sender, subject, date, readable snippet, and extracted **£ order total**, set a **friendly nickname**, **merge** duplicates into an existing order, or **dismiss** false positives as *"Not an order"* (with optional sender ignore).
+- **Archived History tab & mandatory receipt confirmation:** courier "Delivered" emails never archive automatically — you tick **Received** first, and archived orders stay browsable in the **Archived** tab (with one-click **Unarchive**).
 
 ---
 
@@ -143,14 +144,19 @@ Go to **Settings → Dashboards → Resources → Add resource**:
 - `sensor.order_tracker_active` — count of active orders (attributes: `orders`, `last_scan`, `last_error`, `counts_by_status`)
 - `sensor.order_tracker_arriving_today` — count due today or out for delivery (attribute: `orders`)
 - `sensor.order_tracker_delivered_recent` — count delivered and not yet archived (attribute: `orders`)
+- `sensor.order_tracker_archived` — count of archived orders for history & receipt lookup (attribute: `orders`)
 
 ### Services (Actions)
-- `order_tracker.scan_now`
+- `order_tracker.scan_now` *(supports `force_rescan`, `enrich_missing_items`, and `backfill_history`)*
 - `order_tracker.add_order`
-- `order_tracker.update_order`
+- `order_tracker.update_order` *(supports `nickname`, `order_total`, `status`, `items_summary`, `expected_delivery_date`)*
 - `order_tracker.confirm_received` *(required before an order can be archived; accepts optional `archive_immediately: true`)*
+- `order_tracker.confirm_and_archive_bulk`
 - `order_tracker.mark_delivered` *(marks delivered and confirms receipt)*
 - `order_tracker.archive_order` *(only archives orders where receipt is confirmed)*
+- `order_tracker.unarchive_order` *(restores an archived order)*
+- `order_tracker.merge_orders` *(merges a duplicate order + email history into an existing order)*
+- `order_tracker.dismiss_order` *(dismisses a non-order permanently, optionally ignoring its sender)*
 - `order_tracker.clear_delivered` *(only archives delivered orders where receipt is confirmed)*
 
 ### Example Phone Push Notification Automation

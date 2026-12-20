@@ -36,6 +36,8 @@ def _merge_enrichment(primary: EmailParseResult, secondary: EmailParseResult | N
         primary.tracking_url = secondary.tracking_url
     if not primary.order_number and secondary.order_number:
         primary.order_number = secondary.order_number
+    if not primary.order_total and secondary.order_total:
+        primary.order_total = secondary.order_total
     if primary.items_summary == "Order items" and secondary.items_summary != "Order items":
         primary.items_summary = secondary.items_summary
     return primary

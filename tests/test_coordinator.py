@@ -342,3 +342,35 @@ def test_coordinator_429_opens_circuit_without_burning_retries():
     # Must NOT burn retry counters or permanently mark processed
     assert len(coordinator.store.retry_counts) == 0
     assert len(coordinator.store.processed_ids) == 0
+
+
+def test_coordinator_backfill_history_attaches_snippets_without_llm_or_duplicates():
+    from custom_components.order_tracker.const import AI_MODE_GEMINI
+
+    llm_calls = {"count": 0}
+
+    async def fail_if_called(_url, _payload, _headers):
+        llm_calls["count"] += 1
+        raise AssertionError("LLM should not be called for already-processed emails during backfill")
+
+    msg = parse_eml_bytes(load_fixture_bytes("amazon_uk_confirmation.eml"), uid="1")
+    hass = _FakeHass()
+    entry = _make_entry(options={"ai_mode": AI_MODE_GEMINI, "ai_api_key": "fake-key"})
+    coordinator = OrderTrackerCoordinator(
+        hass, entry, imap_client=_FakeImapClient([msg]), http_post=fail_if_called
+    )
+
+    # Initial scan populates order, then simulate pre-v1.3.0 state without email_history/order_total
+    run_async(coordinator._async_update_data())
+    assert len(coordinator.store.orders) == 1
+    order = next(iter(coordinator.store.orders.values()))
+    order.email_history = []
+    order.order_total = None
+
+    # Backfill attaches email_history + £20.49 without calling LLM or duplicating order
+    run_async(coordinator.async_scan_now(backfill_history=True))
+    assert llm_calls["count"] == 0
+    assert len(coordinator.store.orders) == 1
+    assert len(order.email_history) == 1
+    assert order.order_total == "£20.49"
+    assert "Anker USB-C Cable" in order.email_history[0]["snippet"]

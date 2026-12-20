@@ -367,3 +367,37 @@ def test_self_sent_email_without_order_or_tracking_is_ignored():
     )
     res = run_async(parse_email(msg, self_email="shopper@example.com"))
     assert res is None
+
+
+def test_order_total_extraction_across_tiers():
+    # Tier 2 UK regex on Amazon UK confirmation fixture (contains "Order total: £20.49")
+    amz = parse_uk_rules(parse_eml_bytes(load_fixture_bytes("amazon_uk_confirmation.eml")))
+    assert amz is not None
+    assert amz.order_total == "£20.49"
+
+    # Tier 1 Schema.org JSON-LD price + priceCurrency
+    html = """
+    <script type="application/ld+json">
+    {
+      "@context": "http://schema.org",
+      "@type": "Order",
+      "merchant": {"@type": "Organization", "name": "Demo Store"},
+      "orderNumber": "DM-77",
+      "price": "49.5",
+      "priceCurrency": "GBP",
+      "acceptedOffer": [{"@type": "Offer", "itemOffered": {"@type": "Product", "name": "Lamp"}}]
+    }
+    </script>
+    """
+    msg = RawEmailMessage(
+        uid="99",
+        message_id="<price-1@example.com>",
+        sender="Demo Store <orders@demostore.example.co.uk>",
+        subject="Order #DM-77 confirmed",
+        date="2026-12-19T12:00:00+00:00",
+        text_body="",
+        html_body=html,
+    )
+    t1 = parse_schema_org(msg)
+    assert t1 is not None
+    assert t1.order_total == "£49.50"

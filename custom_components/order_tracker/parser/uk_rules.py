@@ -494,6 +494,42 @@ def _is_promotional_noise(subject: str, body: str) -> bool:
     return not bool(strong_order_cue)
 
 
+def parse_order_total(text: str) -> str | None:
+    """Extract a UK order total (e.g. '£20.49') from email text."""
+    if not text:
+        return None
+    patterns = [
+        re.compile(
+            r"\b(?:order\s+total|grand\s+total|total\s+(?:paid|charged|cost|amount|to\s+pay|price)|amount\s+(?:paid|charged)|total)\b"
+            r"[^\n£€$0-9]{0,20}(?:(£|€|\$|GBP|EUR|USD)\s*)(\d{1,3}(?:,\d{3})*(?:\.\d{2})?)",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:order\s+total|grand\s+total|total\s+paid)\b[^\n£€$]{0,12}(\d{1,3}(?:,\d{3})*\.\d{2})\s*(GBP|EUR|USD)\b",
+            re.I,
+        ),
+    ]
+    for pat in patterns:
+        m = pat.search(text)
+        if not m:
+            continue
+        g1, g2 = m.group(1).strip(), m.group(2).strip()
+        if g1.upper() in ("GBP", "EUR", "USD", "£", "€", "$"):
+            sym, amt = g1, g2
+        else:
+            amt, sym = g1, g2
+        try:
+            val = float(amt.replace(",", ""))
+        except ValueError:
+            continue
+        if val <= 0 or val > 100000:
+            continue
+        sym_up = sym.upper()
+        prefix = "£" if sym_up in ("£", "GBP") else ("€" if sym_up in ("€", "EUR") else "$")
+        return f"{prefix}{val:,.2f}"
+    return None
+
+
 def parse_uk_rules(
     email_msg: RawEmailMessage,
     custom_rules: list[CustomRule] | None = None,
@@ -541,6 +577,7 @@ def parse_uk_rules(
     delivery_window = parse_delivery_window(combined)
     tracking_url = _extract_tracking_url(combined, email_msg.html_body, carrier, tracking_number)
     items = _extract_items(email_msg.subject, plain_body)
+    order_total = parse_order_total(plain_body)
 
     # Confidence scoring
     confidence = 0.45
@@ -567,6 +604,7 @@ def parse_uk_rules(
         carrier=carrier,
         tracking_number=tracking_number,
         tracking_url=tracking_url,
+        order_total=order_total,
         source_email_date=email_msg.date,
         confidence=round(min(confidence, 0.95), 2),
     )

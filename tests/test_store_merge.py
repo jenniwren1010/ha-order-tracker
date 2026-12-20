@@ -381,3 +381,106 @@ def test_deduplicate_orders_merges_email_order_and_tracking_duplicates():
     co = store.orders[c1.order_id]
     assert co.items_summary == "Book"
     assert co.status == STATUS_DELIVERED
+
+
+def test_nickname_merge_dismiss_unarchive_and_email_history():
+    store = OrderStore(_FakeHass())
+    o1, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="SampleBooks",
+            items_summary="Hardback Guide",
+            order_number="SB-1",
+            order_total="£19.99",
+            status=STATUS_ORDERED,
+            source_email_date="2026-12-10T10:00:00+00:00",
+        ),
+        email_id="e-sb-1",
+        email_history_entry={
+            "email_id": "e-sb-1",
+            "date": "2026-12-10T10:00:00+00:00",
+            "sender": "orders@samplebooks.example.co.uk",
+            "subject": "Order SB-1 confirmed",
+            "snippet": "Thanks for ordering Hardback Guide. Total: £19.99.",
+            "detected_status": STATUS_ORDERED,
+            "extracted_items": "Hardback Guide",
+            "order_total": "£19.99",
+        },
+    )
+    o2, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="DPD",
+            items_summary="Order items",
+            carrier="DPD",
+            tracking_number="15501112223333",
+            status=STATUS_OUT_FOR_DELIVERY,
+            source_email_date="2026-12-12T08:00:00+00:00",
+        ),
+        email_id="e-dpd-1",
+        email_history_entry={
+            "email_id": "e-dpd-1",
+            "date": "2026-12-12T08:00:00+00:00",
+            "sender": "noreply@dpd.example.co.uk",
+            "subject": "Parcel arriving today",
+            "snippet": "Your parcel 15501112223333 is out for delivery.",
+            "detected_status": STATUS_OUT_FOR_DELIVERY,
+            "extracted_items": "Order items",
+            "order_total": None,
+        },
+    )
+    assert o1 is not None and o2 is not None
+
+    # Set nickname
+    updated, _ = store.update_order(o1.order_id, nickname="Dad's Book")
+    assert updated is not None and updated.nickname == "Dad's Book"
+
+    # Merge courier-only o2 into o1
+    merged, _ = store.merge_orders(o2.order_id, o1.order_id)
+    assert merged is not None
+    assert o2.order_id not in store.orders
+    assert merged.nickname == "Dad's Book"
+    assert merged.items_summary == "Hardback Guide"
+    assert merged.order_total == "£19.99"
+    assert merged.status == STATUS_OUT_FOR_DELIVERY
+    assert merged.tracking_number == "15501112223333"
+    assert len(merged.email_history) == 2
+    assert [e["email_id"] for e in merged.email_history] == ["e-sb-1", "e-dpd-1"]
+
+    # Confirm, archive, then unarchive
+    store.confirm_received(merged.order_id, archive_immediately=True)
+    assert len(store.get_archived_orders()) == 1
+    restored = store.unarchive_order(merged.order_id)
+    assert restored is not None and restored.archived is False
+    assert len(store.get_archived_orders()) == 0
+
+    # Dismiss non-order with ignore_sender=True prevents resurrection
+    fake, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(
+            retailer="RandomClub",
+            items_summary="Monthly Statement",
+            status=STATUS_ORDERED,
+            source_email_date="2026-12-15T09:00:00+00:00",
+        ),
+        email_id="e-fake-1",
+        email_history_entry={
+            "email_id": "e-fake-1",
+            "date": "2026-12-15T09:00:00+00:00",
+            "sender": "News <news@randomclub.example.co.uk>",
+            "subject": "Monthly update",
+            "snippet": "Hello!",
+            "detected_status": STATUS_ORDERED,
+            "extracted_items": "Monthly Statement",
+            "order_total": None,
+        },
+    )
+    assert fake is not None
+    dismissed = store.dismiss_order(fake.order_id, ignore_sender=True)
+    assert dismissed is not None
+    assert fake.order_id not in store.orders
+    assert store.is_dismissed_email("e-fake-1")
+    assert store.is_dismissed_sender("News <news@randomclub.example.co.uk>")
+    # Re-upserting dismissed email must return None
+    resurrect, _, _ = store.upsert_from_parse_result(
+        EmailParseResult(retailer="RandomClub", items_summary="Monthly Statement"),
+        email_id="e-fake-1",
+    )
+    assert resurrect is None

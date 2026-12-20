@@ -25,6 +25,7 @@ async def async_setup_entry(
         OrderTrackerActiveSensor(coordinator, entry),
         OrderTrackerArrivingTodaySensor(coordinator, entry),
         OrderTrackerDeliveredRecentSensor(coordinator, entry),
+        OrderTrackerArchivedSensor(coordinator, entry),
     ]
     async_add_entities(entities)
 
@@ -110,4 +111,27 @@ class OrderTrackerDeliveredRecentSensor(_OrderTrackerBaseSensor):
         data = self.coordinator.data or {}
         return {
             "orders": data.get("delivered_recent", []),
+        }
+
+
+class OrderTrackerArchivedSensor(_OrderTrackerBaseSensor):
+    """Count and list of archived orders for history & receipt lookup."""
+
+    _attr_name = "Order Tracker Archived"
+    _attr_icon = "mdi:archive-outline"
+
+    def __init__(self, coordinator: OrderTrackerCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{entry.entry_id}_archived"
+
+    @property
+    def native_value(self) -> int:
+        data = self.coordinator.data or {}
+        return len(data.get("archived", []))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data or {}
+        return {
+            "orders": data.get("archived", []),
         }

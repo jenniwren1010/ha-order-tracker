@@ -173,7 +173,9 @@
         order_id: "ord-dpd-today",
         retailer: "Currys",
         items_summary: "Ninja Dual Zone Air Fryer",
+        nickname: "Kitchen Air Fryer",
         order_number: "CUR-774821",
+        order_total: "£149.99",
         status: "out_for_delivery",
         expected_delivery_date: isoOffset(0),
         delivery_window: "11:00–12:00",
@@ -182,6 +184,28 @@
         tracking_url: "https://track.dpd.co.uk/search?reference=15501234567890",
         receipt_confirmed: false,
         receipt_confirmed_at: null,
+        email_history: [
+          {
+            email_id: "cur-1",
+            date: new Date(Date.now() - 86400000).toISOString(),
+            sender: "Currys <orders@currys.co.uk>",
+            subject: "Order confirmation #CUR-774821",
+            snippet: "Thank you for your order of Ninja Dual Zone Air Fryer. Order total: £149.99.",
+            detected_status: "ordered",
+            extracted_items: "Ninja Dual Zone Air Fryer",
+            order_total: "£149.99",
+          },
+          {
+            email_id: "dpd-1",
+            date: new Date(Date.now() - 3600000).toISOString(),
+            sender: "DPD <noreply@dpd.co.uk>",
+            subject: "Your Currys parcel will arrive between 11:00 and 12:00",
+            snippet: "Your DPD driver is on the way with parcel 15501234567890.",
+            detected_status: "out_for_delivery",
+            extracted_items: "Order items",
+            order_total: null,
+          },
+        ],
         updated_at: new Date(Date.now() - 3600000).toISOString(),
         archived: false,
       },
@@ -342,6 +366,9 @@
       const delivered = orders
         .filter((o) => !o.archived && o.status === "delivered")
         .sort((a, b) => (b.delivered_at || "").localeCompare(a.delivered_at || ""));
+      const archived = orders
+        .filter((o) => o.archived)
+        .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
 
       const counts = {};
       for (const o of orders) {
@@ -366,6 +393,10 @@
           "sensor.order_tracker_delivered_recent": {
             state: String(delivered.length),
             attributes: { orders: delivered },
+          },
+          "sensor.order_tracker_archived": {
+            state: String(archived.length),
+            attributes: { orders: archived },
           },
         },
         callService: async (domain, service, data) => {
@@ -414,6 +445,28 @@
                 o.updated_at = nowIso;
               }
             }
+          } else if (service === "update_order") {
+            const target = orders.find((o) => o.order_id === data.order_id);
+            if (target) {
+              if (data.nickname !== undefined) target.nickname = (data.nickname || "").trim() || null;
+              if (data.order_total !== undefined) target.order_total = (data.order_total || "").trim() || null;
+              target.updated_at = new Date().toISOString();
+            }
+          } else if (service === "merge_orders") {
+            const srcIdx = orders.findIndex((o) => o.order_id === data.source_order_id);
+            const tgt = orders.find((o) => o.order_id === data.target_order_id);
+            if (srcIdx !== -1 && tgt && orders[srcIdx].order_id !== tgt.order_id) {
+              const src = orders[srcIdx];
+              tgt.email_history = [...(tgt.email_history || []), ...(src.email_history || [])];
+              if (!tgt.nickname && src.nickname) tgt.nickname = src.nickname;
+              if (!tgt.order_total && src.order_total) tgt.order_total = src.order_total;
+              orders.splice(srcIdx, 1);
+            }
+          } else if (service === "dismiss_order") {
+            orders = orders.filter((o) => o.order_id !== data.order_id);
+          } else if (service === "unarchive_order") {
+            const target = orders.find((o) => o.order_id === data.order_id);
+            if (target) target.archived = false;
           } else if (service === "archive_order") {
             const target = orders.find((o) => o.order_id === data.order_id);
             if (target && target.receipt_confirmed === true) {

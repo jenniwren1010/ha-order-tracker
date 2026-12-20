@@ -14,6 +14,12 @@ scan_now:
       default: false
       selector:
         boolean:
+    backfill_history:
+      name: Backfill email history
+      description: Attach readable email history snippets and order totals to existing orders without spending Gemini quota.
+      default: false
+      selector:
+        boolean:
 
 add_order:
   name: Add order
@@ -94,6 +100,16 @@ update_order:
       description: Updated item description.
       selector:
         text:
+    nickname:
+      name: Nickname
+      description: Friendly custom nickname shown instead of the extracted item name (leave blank to clear).
+      selector:
+        text:
+    order_total:
+      name: Order total
+      description: Order total price (e.g. £24.99).
+      selector:
+        text:
     expected_delivery_date:
       name: Expected delivery date
       description: Updated expected delivery date (YYYY-MM-DD).
@@ -149,6 +165,51 @@ archive_order:
       required: true
       selector:
         text:
+
+unarchive_order:
+  name: Unarchive order
+  description: Restore an archived order back to the main list.
+  fields:
+    order_id:
+      name: Order ID
+      description: Unique ID of the archived order to restore.
+      required: true
+      selector:
+        text:
+
+merge_orders:
+  name: Merge orders
+  description: Merge a duplicate or courier-only order into an existing order (combining both email histories).
+  fields:
+    source_order_id:
+      name: Source order ID
+      description: The duplicate/secondary order ID to merge and remove.
+      required: true
+      selector:
+        text:
+    target_order_id:
+      name: Target order ID
+      description: The main order ID to keep.
+      required: true
+      selector:
+        text:
+
+dismiss_order:
+  name: Dismiss (Not an order)
+  description: Permanently dismiss a false-positive item so its emails never re-appear.
+  fields:
+    order_id:
+      name: Order ID
+      description: Unique ID of the non-order item to dismiss.
+      required: true
+      selector:
+        text:
+    ignore_sender:
+      name: Also ignore sender
+      description: Ignore future emails from this sender address automatically.
+      default: false
+      selector:
+        boolean:
 
 clear_delivered:
   name: Clear delivered

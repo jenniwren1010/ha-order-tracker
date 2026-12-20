@@ -24,8 +24,11 @@ from .const import (
     SERVICE_CLEAR_DELIVERED,
     SERVICE_CONFIRM_AND_ARCHIVE_BULK,
     SERVICE_CONFIRM_RECEIVED,
+    SERVICE_DISMISS_ORDER,
     SERVICE_MARK_DELIVERED,
+    SERVICE_MERGE_ORDERS,
     SERVICE_SCAN_NOW,
+    SERVICE_UNARCHIVE_ORDER,
     SERVICE_UPDATE_ORDER,
     STATUS_ORDERED,
     VERSION,
@@ -55,6 +58,8 @@ UPDATE_ORDER_SCHEMA = vol.Schema(
         vol.Required("order_id"): str,
         vol.Optional("status"): vol.In(ALL_STATUSES),
         vol.Optional("items_summary"): str,
+        vol.Optional("nickname"): vol.Any(str, None),
+        vol.Optional("order_total"): vol.Any(str, None),
         vol.Optional("expected_delivery_date"): vol.Any(str, None),
         vol.Optional("carrier"): vol.Any(str, None),
         vol.Optional("tracking_url"): vol.Any(str, None),
@@ -66,10 +71,23 @@ SCAN_NOW_SCHEMA = vol.Schema(
     {
         vol.Optional("force_rescan", default=False): bool,
         vol.Optional("enrich_missing_items", default=False): bool,
+        vol.Optional("backfill_history", default=False): bool,
     }
 )
 
 ORDER_ID_SCHEMA = vol.Schema({vol.Required("order_id"): str})
+MERGE_ORDERS_SCHEMA = vol.Schema(
+    {
+        vol.Required("source_order_id"): str,
+        vol.Required("target_order_id"): str,
+    }
+)
+DISMISS_ORDER_SCHEMA = vol.Schema(
+    {
+        vol.Required("order_id"): str,
+        vol.Optional("ignore_sender", default=False): bool,
+    }
+)
 CONFIRM_RECEIVED_SCHEMA = vol.Schema(
     {
         vol.Required("order_id"): str,
@@ -111,10 +129,12 @@ def _register_services(hass: HomeAssistant) -> None:
     async def handle_scan_now(call: ServiceCall) -> None:
         force_rescan = bool(call.data.get("force_rescan", False))
         enrich_missing_items = bool(call.data.get("enrich_missing_items", False))
+        backfill_history = bool(call.data.get("backfill_history", False))
         for coordinator in _get_coordinators(hass):
             await coordinator.async_scan_now(
                 force_rescan=force_rescan,
                 enrich_missing_items=enrich_missing_items,
+                backfill_history=backfill_history,
             )
 
     async def handle_add_order(call: ServiceCall) -> None:
@@ -140,12 +160,37 @@ def _register_services(hass: HomeAssistant) -> None:
                 order_id,
                 status=call.data.get("status"),
                 items_summary=call.data.get("items_summary"),
+                nickname=call.data.get("nickname"),
+                order_total=call.data.get("order_total"),
                 expected_delivery_date=call.data.get("expected_delivery_date"),
                 carrier=call.data.get("carrier"),
                 tracking_url=call.data.get("tracking_url"),
                 delivery_window=call.data.get("delivery_window"),
             )
             if updated is not None:
+                return
+
+    async def handle_merge_orders(call: ServiceCall) -> None:
+        source_id = call.data["source_order_id"]
+        target_id = call.data["target_order_id"]
+        for coordinator in _get_coordinators(hass):
+            merged = await coordinator.async_merge_orders(source_id, target_id)
+            if merged is not None:
+                return
+
+    async def handle_dismiss_order(call: ServiceCall) -> None:
+        order_id = call.data["order_id"]
+        ignore_sender = bool(call.data.get("ignore_sender", False))
+        for coordinator in _get_coordinators(hass):
+            removed = await coordinator.async_dismiss_order(order_id, ignore_sender=ignore_sender)
+            if removed is not None:
+                return
+
+    async def handle_unarchive_order(call: ServiceCall) -> None:
+        order_id = call.data["order_id"]
+        for coordinator in _get_coordinators(hass):
+            restored = await coordinator.async_unarchive_order(order_id)
+            if restored is not None:
                 return
 
     async def handle_confirm_received(call: ServiceCall) -> None:
@@ -191,6 +236,9 @@ def _register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_CONFIRM_AND_ARCHIVE_BULK, handle_confirm_and_archive_bulk, schema=CONFIRM_BULK_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_MARK_DELIVERED, handle_mark_delivered, schema=ORDER_ID_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_ARCHIVE_ORDER, handle_archive_order, schema=ORDER_ID_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_UNARCHIVE_ORDER, handle_unarchive_order, schema=ORDER_ID_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_MERGE_ORDERS, handle_merge_orders, schema=MERGE_ORDERS_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_DISMISS_ORDER, handle_dismiss_order, schema=DISMISS_ORDER_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_DELIVERED, handle_clear_delivered)
 
 

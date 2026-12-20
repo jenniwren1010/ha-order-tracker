@@ -37,7 +37,7 @@ from .const import (
 )
 from .imap_client import ImapEmailClient, ImapError, build_client_from_config
 from .parser import parse_email
-from .parser.models import Order, utc_now_iso
+from .parser.models import Order, build_email_history_entry, utc_now_iso
 from .store import OrderStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,6 +70,7 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.imap_client = imap_client if imap_client is not None else build_client_from_config(entry.data)
         self._http_post = http_post
         self._initialized = False
+        self._backfill_history_once = False
 
     async def async_initialize(self) -> None:
         """Load persistent state once before first refresh."""
@@ -109,11 +110,15 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fetch new emails, run 3-tier parsing, merge into store, and emit events."""
         await self.async_initialize()
 
+        backfill_mode = self._backfill_history_once
+        self._backfill_history_once = False
+        fetch_processed = set() if backfill_mode else set(self.store.processed_ids)
+
         try:
             emails = await self.imap_client.async_fetch_new_emails(
                 self.hass,
                 lookback_days=self._lookback_days,
-                processed_ids=set(self.store.processed_ids),
+                processed_ids=fetch_processed,
             )
         except (ImapError, TimeoutError, OSError) as err:
             _LOGGER.warning("Order Tracker IMAP scan error: %s", err)
@@ -147,17 +152,29 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         llm_calls_used = 0
         consecutive_transient = 0
         circuit_open = False
-        newest_first_keys = {m.dedup_key for m in emails[-MAX_LLM_CALLS_PER_SCAN:]} if len(emails) > MAX_LLM_CALLS_PER_SCAN else {m.dedup_key for m in emails}
+        unprocessed_emails = [m for m in emails if not self.store.is_processed(m.dedup_key)]
+        newest_first_keys = (
+            {m.dedup_key for m in unprocessed_emails[-MAX_LLM_CALLS_PER_SCAN:]}
+            if len(unprocessed_emails) > MAX_LLM_CALLS_PER_SCAN
+            else {m.dedup_key for m in unprocessed_emails}
+        )
 
         status_events: list[tuple[Order, str | None]] = []
 
         for email_msg in emails:
             dedup_key = email_msg.dedup_key
-            if self.store.is_processed(dedup_key):
+            if self.store.is_dismissed_email(dedup_key) or self.store.is_dismissed_sender(email_msg.sender):
+                self.store.mark_processed(dedup_key)
                 continue
 
+            already_processed = self.store.is_processed(dedup_key)
+            if already_processed and not backfill_mode:
+                continue
+
+            # During backfill, never spend Gemini quota on already-processed emails
             allow_llm = (
-                ai_mode != DEFAULT_AI_MODE
+                not already_processed
+                and ai_mode != DEFAULT_AI_MODE
                 and not circuit_open
                 and llm_calls_used < MAX_LLM_CALLS_PER_SCAN
                 and dedup_key in newest_first_keys
@@ -180,8 +197,9 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             except Exception as err:
                 _LOGGER.warning("Failed parsing email '%s': %s", email_msg.subject, err)
-                self.store.clear_retry(dedup_key)
-                self.store.mark_processed(dedup_key)
+                if not already_processed:
+                    self.store.clear_retry(dedup_key)
+                    self.store.mark_processed(dedup_key)
                 continue
 
             if meta.get("llm_called"):
@@ -204,12 +222,30 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if session is not None and not circuit_open and llm_calls_used < MAX_LLM_CALLS_PER_SCAN:
                     await asyncio.sleep(1.5)
 
+            history_entry = build_email_history_entry(email_msg, result)
+
+            if already_processed and backfill_mode:
+                # Attach email history + deterministic order_total to matching existing order only (never create new orders)
+                existing = self.store._find_matching_order(result, email_id=dedup_key) if result is not None else None
+                if existing is None:
+                    for ord_obj in self.store.orders.values():
+                        if dedup_key in ord_obj.source_email_ids:
+                            existing = ord_obj
+                            break
+                if existing is not None:
+                    from .store import _merge_email_history
+                    existing.email_history = _merge_email_history(existing.email_history, [history_entry])
+                    if result is not None and not existing.order_total and result.order_total:
+                        existing.order_total = result.order_total
+                continue
+
             if result is not None:
                 order, old_status, changed = self.store.upsert_from_parse_result(
                     result,
                     email_id=dedup_key,
+                    email_history_entry=history_entry,
                 )
-                if changed:
+                if order is not None and changed:
                     status_events.append((order, old_status))
 
             if meta.get("llm_deferred"):
@@ -238,6 +274,7 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         force_rescan: bool = False,
         enrich_missing_items: bool = False,
+        backfill_history: bool = False,
     ) -> None:
         """Trigger an immediate IMAP scan."""
         await self.async_initialize()
@@ -245,6 +282,8 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.store.clear_processed_ids()
         elif enrich_missing_items:
             self.store.requeue_generic_item_emails()
+        if backfill_history:
+            self._backfill_history_once = True
         await self.async_refresh()
 
     async def async_add_order(
@@ -284,6 +323,8 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         status: str | None = None,
         items_summary: str | None = None,
+        nickname: str | None = None,
+        order_total: str | None = None,
         expected_delivery_date: str | None = None,
         carrier: str | None = None,
         tracking_url: str | None = None,
@@ -295,6 +336,8 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             order_id,
             status=status,
             items_summary=items_summary,
+            nickname=nickname,
+            order_total=order_total,
             expected_delivery_date=expected_delivery_date,
             carrier=carrier,
             tracking_url=tracking_url,
@@ -307,6 +350,47 @@ class OrderTrackerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._fire_status_changed(order, old_status)
         self.async_set_updated_data(self.store.build_snapshot())
         return order
+
+    async def async_merge_orders(
+        self,
+        source_order_id: str,
+        target_order_id: str,
+    ) -> Order | None:
+        """Manually merge source order into target order."""
+        await self.async_initialize()
+        merged, old_status = self.store.merge_orders(source_order_id, target_order_id)
+        if merged is None:
+            return None
+        await self.store.async_save()
+        if old_status != merged.status:
+            self._fire_status_changed(merged, old_status)
+        self.async_set_updated_data(self.store.build_snapshot())
+        return merged
+
+    async def async_dismiss_order(
+        self,
+        order_id: str,
+        *,
+        ignore_sender: bool = False,
+    ) -> Order | None:
+        """Dismiss a non-order item permanently."""
+        await self.async_initialize()
+        removed = self.store.dismiss_order(order_id, ignore_sender=ignore_sender)
+        if removed is None:
+            return None
+        await self.store.async_save()
+        self.async_set_updated_data(self.store.build_snapshot())
+        return removed
+
+    async def async_unarchive_order(self, order_id: str) -> Order | None:
+        """Restore an archived order."""
+        await self.async_initialize()
+        restored = self.store.unarchive_order(order_id)
+        if restored is None:
+            return None
+        await self.store.async_save()
+        self.async_set_updated_data(self.store.build_snapshot())
+        return restored
 
     async def async_confirm_received(
         self,
